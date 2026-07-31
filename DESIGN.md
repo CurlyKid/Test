@@ -359,6 +359,31 @@ surrogate with `G(k)`, then subtracting the KL penalty. Selecting plain GRPO vs
 IcePop-decorated GRPO is a configuration choice, so LoRA/DoRA/IcePop
 comparisons stay controlled.
 
+### 5.6 Train / inference / reference realization (implementation note)
+
+The Python reference makes the three policies concrete without a second model
+copy, so the ratio `k = pi_train / pi_infer` and the KL reference are genuine:
+
+- INFER (behavior) log-probabilities are captured once at rollout time, from the
+  model state that generated the rollout, and detached
+  (`ModelBackendPort.generate_with_logprobs`). They are the log-softmax of the
+  realized generated tokens (no sampling warpers), so they line up with the
+  train log-probs.
+- TRAIN log-probabilities are recomputed every inner epoch from the CURRENT
+  adapter parameters WITH autograd (`ModelBackendPort.token_logprobs` outside
+  `torch.no_grad`). Before the first update train equals infer so `k == 1`;
+  after each optimizer step the trained policy drifts, so `k != 1` for the
+  tokens whose probability moved, which is exactly what IcePop's band gates.
+- REFERENCE log-probabilities come from the base model with the PEFT adapter
+  DISABLED (`with model.disable_adapter():`), detached. This is the frozen
+  policy the `gamma * KL` penalty pulls the trained policy back toward.
+
+The differentiable objective lives in `adapters/python/torch_objective.py`
+(`grpo_loss` / `icepop_loss`) and mirrors the pure-Python reference
+(`grpo_icepop.py`) within `1e-5` on the shared toy cases; the gate `G(k)` is
+applied as a stop-gradient `0/1` mask computed from the detached ratio, and the
+KL term is applied to all tokens (sections 5.2-5.3).
+
 ## 6. Adapters
 
 Adapters implement the ports and are grouped by backend language under

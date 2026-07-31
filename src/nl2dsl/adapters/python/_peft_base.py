@@ -7,9 +7,11 @@ the shared plumbing lives here.
 
 Heavy dependencies (``peft``/``torch``) are imported lazily *inside* the methods
 that need them, never at module top level, so importing this module (and thus
-the whole adapters package) succeeds without the ``ml`` extra installed. Method
-bodies are skeletal: signatures and types are complete, and the real tensor work
-is filled in behind the port later.
+the whole adapters package) succeeds without the ``ml`` extra installed (NFR2).
+
+Invariants enforced here: :meth:`apply` wraps a frozen base model so only the
+injected adapter parameters are trainable, and :meth:`state_dict` /
+:meth:`load_state_dict` round-trip the adapter-only state for checkpointing.
 """
 
 from __future__ import annotations
@@ -18,6 +20,11 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from nl2dsl.domain.models import AdapterConfig, AdapterKind, Model, Parameter
+
+#: Fallback target modules when a config leaves ``target_modules`` empty. gpt2
+#: fuses q/k/v into the ``c_attn`` projection, which is the standard LoRA/DoRA
+#: injection point for the GPT-2 family used by this project.
+_DEFAULT_TARGET_MODULES: tuple[str, ...] = ("c_attn",)
 
 
 class _PeftAdapterBase:
@@ -32,15 +39,24 @@ class _PeftAdapterBase:
         raise NotImplementedError
 
     def _lora_config(self, config: AdapterConfig) -> Any:
-        """Build a ``peft.LoraConfig`` (lazy import); ``use_dora`` set per subclass."""
-        from peft import LoraConfig  # lazy: only needed when actually applying
+        """Build a ``peft.LoraConfig`` (lazy import); ``use_dora`` set per subclass.
 
+        Falls back to :data:`_DEFAULT_TARGET_MODULES` (``c_attn`` for gpt2) when
+        the caller does not pin ``target_modules``. ``lora_alpha`` is cast to
+        ``int`` because ``peft`` types it as an integer scaling factor even
+        though :class:`AdapterConfig.alpha` is a float.
+        """
+        from peft import LoraConfig, TaskType  # lazy: only needed when applying
+
+        target_modules = list(config.target_modules) or list(_DEFAULT_TARGET_MODULES)
         return LoraConfig(
             r=config.rank,
-            lora_alpha=config.alpha,
+            lora_alpha=int(config.alpha),
             lora_dropout=config.dropout,
-            target_modules=list(config.target_modules) or None,
+            target_modules=target_modules,
             use_dora=self.use_dora,
+            bias="none",
+            task_type=TaskType.CAUSAL_LM,
         )
 
     def apply(self, model: Model, config: AdapterConfig) -> Model:
@@ -68,3 +84,10 @@ class _PeftAdapterBase:
         from peft import get_peft_model_state_dict  # lazy import
 
         return get_peft_model_state_dict(model)
+
+    def load_state_dict(self, model: Model, state: Mapping[str, Any]) -> Model:
+        """Load an adapter-only ``state`` produced by :meth:`state_dict`."""
+        from peft import set_peft_model_state_dict  # lazy import
+
+        set_peft_model_state_dict(model, dict(state))
+        return model
