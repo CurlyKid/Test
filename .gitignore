@@ -23,6 +23,12 @@ build/
 *.egg-info/
 .eggs/
 
+# Experiment run artifacts (metrics.json, plots/*.png and RESULTS.md ARE committed)
+results/checkpoints/
+runs/
+*.ckpt
+*.pt
+
 # Editor / OS cruft
 .idea/
 .vscode/

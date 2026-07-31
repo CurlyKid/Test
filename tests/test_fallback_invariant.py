@@ -9,6 +9,8 @@ All adapter modules must import WITHOUT torch/transformers/peft installed.
 from __future__ import annotations
 
 import importlib
+import os
+import subprocess
 import sys
 
 import pytest
@@ -26,6 +28,7 @@ ADAPTER_MODULES = [
     "nl2dsl.adapters.python.lora_adapter",
     "nl2dsl.adapters.python.dora_adapter",
     "nl2dsl.adapters.python.model_backend",
+    "nl2dsl.adapters.python.torch_objective",
     "nl2dsl.adapters.python.dataset",
     "nl2dsl.adapters.python.hf_trainer",
     "nl2dsl.adapters.julia.optimizer_stub",
@@ -42,12 +45,24 @@ def _force_accelerators_absent(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_adapter_modules_import_without_ml_extra() -> None:
+    # In-process: every adapter module imports cleanly on the base path.
     for name in ADAPTER_MODULES:
         module = importlib.import_module(name)
         assert module is not None
-    # Importing the adapters must not have pulled in the heavy ML stack.
-    for pkg in ("torch", "transformers", "peft"):
-        assert pkg not in sys.modules
+    # Importing the adapters must not pull in the heavy ML stack. This is
+    # checked in a FRESH subprocess so the assertion holds even when the wider
+    # pytest session has already imported torch for the ml-gated tests (which
+    # would otherwise pollute this process's ``sys.modules``). This mirrors the
+    # NFR2 guard command in the feature verification steps.
+    imports = "; ".join(f"import {name}" for name in ADAPTER_MODULES)
+    code = (
+        f"import sys; {imports}; "
+        "heavy = {'torch', 'transformers', 'peft'} & set(sys.modules); "
+        "assert not heavy, sorted(heavy)"
+    )
+    env = {**os.environ, DISABLE_JULIA_ENV: "1", DISABLE_MOJO_ENV: "1"}
+    result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
 
 
 def test_julia_adapter_selects_python_fallback() -> None:

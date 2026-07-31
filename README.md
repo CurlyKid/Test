@@ -21,9 +21,24 @@ uv pip install -e '.[dev]'
 pytest -q
 ```
 
-Heavy ML dependencies (torch, transformers, peft, datasets) are an optional
-`ml` extra and are not needed to import the package or run the test suite:
+Heavy ML dependencies (torch, transformers, peft, datasets, matplotlib) are an
+optional `ml` extra and are not needed to import the package or run the base
+test suite:
 
 ```sh
 uv pip install -e '.[ml]'
 ```
+
+### Run the experiment
+
+With the `ml` extra installed, run the end-to-end LoRA vs DoRA vs
+IcePop-stabilized GRPO comparison on the verifiable NL->regex oracle. It writes
+`results/metrics.json`, plots under `results/plots/`, and `RESULTS.md`:
+
+```sh
+HF_HUB_DISABLE_TELEMETRY=1 python -m nl2dsl.experiment --preset full --output-dir results
+```
+
+Use `--preset smoke` for a tiny/fast run on `sshleifer/tiny-gpt2`. See
+[RESULTS.md](RESULTS.md) for the measured numbers and interpretation, and
+`DESIGN.md` section 11 for the experiment design.
