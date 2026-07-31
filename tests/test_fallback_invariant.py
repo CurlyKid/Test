@@ -1,0 +1,81 @@
+"""The architectural invariant: Mojo/Julia are optional, never load-bearing.
+
+With Julia/Mojo absent (as in CI) the accelerator adapters must select their
+pure-Python fallback, still satisfy their contracts, and produce correct
+results. The Mojo kernel masking must equal the pure-Python reference exactly.
+All adapter modules must import WITHOUT torch/transformers/peft installed.
+"""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import sys
+
+import pytest
+
+from nl2dsl.adapters.julia.optimizer_stub import JuliaOptimizerAdapter
+from nl2dsl.adapters.mojo.kernels_stub import MojoKernelAdapter
+from nl2dsl.adapters.python.grpo_icepop import icepop_mask, icepop_mask_seq
+from nl2dsl.capability import DISABLE_JULIA_ENV, DISABLE_MOJO_ENV
+
+# Every adapter module must be import-safe without the ``ml`` extra.
+ADAPTER_MODULES = [
+    "nl2dsl.adapters.python.grpo_icepop",
+    "nl2dsl.adapters.python.reward_oracle",
+    "nl2dsl.adapters.python.lora_adapter",
+    "nl2dsl.adapters.python.dora_adapter",
+    "nl2dsl.adapters.python.model_backend",
+    "nl2dsl.adapters.python.dataset",
+    "nl2dsl.adapters.python.hf_trainer",
+    "nl2dsl.adapters.julia.optimizer_stub",
+    "nl2dsl.adapters.mojo.kernels_stub",
+    "nl2dsl.eval.harness",
+]
+
+
+@pytest.fixture(autouse=True)
+def _force_accelerators_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Force Julia/Mojo detection off so the Python fallback path is exercised."""
+    monkeypatch.setenv(DISABLE_JULIA_ENV, "1")
+    monkeypatch.setenv(DISABLE_MOJO_ENV, "1")
+
+
+def test_ml_extra_is_not_required() -> None:
+    # The reference/test path must not depend on the heavy ML stack.
+    for pkg in ("torch", "transformers", "peft"):
+        assert importlib.util.find_spec(pkg) is None, f"{pkg} unexpectedly installed"
+
+
+def test_adapter_modules_import_without_ml_extra() -> None:
+    for name in ADAPTER_MODULES:
+        module = importlib.import_module(name)
+        assert module is not None
+    # Importing the adapters must not have pulled in the heavy ML stack.
+    for pkg in ("torch", "transformers", "peft"):
+        assert pkg not in sys.modules
+
+
+def test_julia_adapter_selects_python_fallback() -> None:
+    adapter = JuliaOptimizerAdapter.create()
+    assert adapter.using_fallback is True
+    assert adapter.backend == "python"
+    # Fallback still produces correct results.
+    assert adapter.reduce_scores([1.0, 0.0, 1.0, 0.0]) == 0.5
+    assert adapter.reduce_scores([]) == 0.0
+
+
+def test_mojo_adapter_selects_python_fallback() -> None:
+    adapter = MojoKernelAdapter.create()
+    assert adapter.using_fallback is True
+    assert adapter.backend == "python"
+
+
+def test_mojo_masking_equals_pure_python_reference() -> None:
+    adapter = MojoKernelAdapter.create()
+    for k in [0.0, 0.4, 0.5, 1.0, 2.5, 5.0, 6.0, 42.0]:
+        assert adapter.mask_ratio(k) == icepop_mask(k)
+    ks = [0.1, 0.5, 1.0, 5.0, 6.0]
+    assert adapter.mask_ratios(ks) == icepop_mask_seq(ks)
+    # Custom bounds must also agree.
+    assert adapter.mask_ratios(ks, alpha=0.3, beta=2.0) == icepop_mask_seq(ks, alpha=0.3, beta=2.0)
