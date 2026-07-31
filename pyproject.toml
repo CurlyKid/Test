@@ -1,0 +1,70 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "nl2dsl"
+version = "0.1.0"
+description = "Verifiable natural-language to DSL translation fine-tuning framework (LoRA/DoRA/IcePop) in a hexagonal Python+Julia+Mojo architecture"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "nl2dsl authors" }]
+keywords = ["llm", "peft", "lora", "dora", "icepop", "grpo", "rl", "dsl", "hexagonal"]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "License :: OSI Approved :: Apache Software License",
+]
+dependencies = [
+    "typing-extensions>=4.0; python_version < '3.11'",
+]
+
+[project.optional-dependencies]
+ml = [
+    "torch",
+    "transformers",
+    "peft",
+    "datasets",
+]
+dev = [
+    "pytest",
+    "ruff",
+    "black",
+    "mypy",
+]
+
+[project.urls]
+Homepage = "https://github.com/nl2dsl/nl2dsl"
+Documentation = "https://github.com/nl2dsl/nl2dsl/blob/main/DESIGN.md"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/nl2dsl"]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.black]
+line-length = 100
+target-version = ["py310"]
+
+[tool.mypy]
+python_version = "3.10"
+disallow_untyped_defs = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+
+[[tool.mypy.overrides]]
+module = ["torch.*", "transformers.*", "peft.*", "datasets.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
