@@ -262,7 +262,18 @@ def test_train_step_updates_only_adapter(
     report = trainer.train(model, dataset, objective, reward, config)
 
     assert report.steps_completed == 2
-    for key in ("train_reward_mean", "final_reward_mean", "loss", "masked_fraction", "mean_kl"):
+    for key in (
+        "train_reward_mean",
+        "final_reward_mean",
+        "loss_mean",
+        "loss_final",
+        "grad_norm_mean",
+        "grad_norm_final",
+        "masked_fraction_mean",
+        "masked_fraction_final",
+        "mean_kl_mean",
+        "mean_kl_final",
+    ):
         assert key in report.metrics
     assert report.metrics["steps"] == 2.0
     assert report.checkpoints, "expected at least one checkpoint"

@@ -29,8 +29,10 @@ _EXPECTED_KEYS = (
     "wall_clock_s",
     "train_reward_mean",
     "final_reward_mean",
-    "masked_fraction",
-    "mean_kl",
+    "masked_fraction_mean",
+    "masked_fraction_final",
+    "mean_kl_mean",
+    "mean_kl_final",
 )
 
 

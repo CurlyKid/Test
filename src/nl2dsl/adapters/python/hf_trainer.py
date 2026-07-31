@@ -52,6 +52,16 @@ __all__ = ["HfTrainer", "TrainRuntime"]
 _ADV_EPS = 1e-8
 
 
+def _mean(values: Sequence[float]) -> float:
+    """Arithmetic mean of per-step values (``0.0`` when no steps ran)."""
+    return sum(values) / len(values) if values else 0.0
+
+
+def _final(values: Sequence[float]) -> float:
+    """Final recorded per-step value (``0.0`` when no steps ran)."""
+    return values[-1] if values else 0.0
+
+
 @dataclass
 class TrainRuntime:
     """Rollout/optimization knobs that do not belong on :class:`TrainConfig`.
@@ -120,9 +130,18 @@ class HfTrainer:
             self._sft_warmup(model, data, optimizer, data_config, runtime)
 
         checkpoints: list[str] = []
-        step_rewards: list[float] = []
-        last: dict[str, float] = {}
         prompt_stream = self._prompt_stream(data, data_config)
+
+        # Per-step diagnostics: we record the LAST inner-epoch value of each step
+        # (the state the optimizer left the policy in for that step) and later
+        # report BOTH the run-mean (average over steps) and the final-step value
+        # under unambiguous ``*_mean`` / ``*_final`` keys.
+        use_reference = isinstance(objective, IcePopObjective)
+        step_rewards: list[float] = []
+        step_losses: list[float] = []
+        step_grad_norms: list[float] = []
+        step_masked_fractions: list[float] = []
+        step_mean_kls: list[float] = []
 
         for step in range(config.steps):
             samples = [next(prompt_stream) for _ in range(runtime.prompts_per_step)]
@@ -133,7 +152,9 @@ class HfTrainer:
             mean_reward = sum(r.reward for r in rollouts) / len(rollouts)
             step_rewards.append(mean_reward)
 
-            ref_logprobs = self._reference_logprobs(model, rollouts)
+            # Only IcePop consumes reference log-probs (KL penalty); plain GRPO
+            # ignores them, so we skip the adapter-disabled forward pass there.
+            ref_logprobs = self._reference_logprobs(model, rollouts) if use_reference else []
             infer_logprobs = [self._tensor(model, r.infer_logprobs) for r in rollouts]
             advantages = [self._tensor(model, [r.advantage] * len(r.gen_ids)) for r in rollouts]
 
@@ -153,27 +174,32 @@ class HfTrainer:
                 optimizer.step()
                 loss_value = float(loss.item())
 
-            last = {
-                "reward": mean_reward,
-                "loss": loss_value,
-                "grad_norm": grad_norm,
-                "masked_fraction": diagnostics.get("masked_fraction", 0.0),
-                "mean_kl": diagnostics.get("mean_kl", 0.0),
-            }
+            step_losses.append(loss_value)
+            step_grad_norms.append(grad_norm)
+            step_masked_fractions.append(diagnostics.get("masked_fraction", 0.0))
+            step_mean_kls.append(diagnostics.get("mean_kl", 0.0))
 
             if runtime.checkpoint_interval and (step + 1) % runtime.checkpoint_interval == 0:
                 checkpoints.append(self._checkpoint(model, runtime, step + 1))
 
         checkpoints.append(self._checkpoint(model, runtime, config.steps))
 
-        train_reward_mean = sum(step_rewards) / len(step_rewards) if step_rewards else 0.0
         metrics = {
-            "train_reward_mean": train_reward_mean,
-            "final_reward_mean": last.get("reward", 0.0),
-            "loss": last.get("loss", 0.0),
-            "masked_fraction": last.get("masked_fraction", 0.0),
-            "mean_kl": last.get("mean_kl", 0.0),
-            "grad_norm": last.get("grad_norm", 0.0),
+            # Reward: mean over steps and the final step's value.
+            "train_reward_mean": _mean(step_rewards),
+            "final_reward_mean": _final(step_rewards),
+            "reward_mean": _mean(step_rewards),
+            "reward_final": _final(step_rewards),
+            # Loss / grad-norm: run-mean and final-step value.
+            "loss_mean": _mean(step_losses),
+            "loss_final": _final(step_losses),
+            "grad_norm_mean": _mean(step_grad_norms),
+            "grad_norm_final": _final(step_grad_norms),
+            # IcePop gate diagnostics: run-mean over steps and the final step.
+            "masked_fraction_mean": _mean(step_masked_fractions),
+            "masked_fraction_final": _final(step_masked_fractions),
+            "mean_kl_mean": _mean(step_mean_kls),
+            "mean_kl_final": _final(step_mean_kls),
             "steps": float(config.steps),
         }
         return TrainReport(
@@ -315,7 +341,10 @@ class HfTrainer:
         eos_id = tokenizer.eos_token_id
         device = self.backend._device(model)
         stream = self._prompt_stream(data, data_config)
-        model.train()
+        # Run warmup in eval() mode: gpt2's residual/attention dropout is OFF for
+        # a deterministic common init, while autograd still flows so the
+        # optimizer step below trains the adapter (grad works in eval mode).
+        model.eval()
         for _ in range(runtime.warmup_steps):
             sample = next(stream)
             prompt_ids = tokenizer(sample.prompt)["input_ids"]

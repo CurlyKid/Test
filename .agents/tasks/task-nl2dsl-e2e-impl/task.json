@@ -1,8 +1,8 @@
 {
   "task_id": "task-nl2dsl-e2e-impl",
   "task_description": "Replace the nl2dsl port stubs with real, working implementations and run a measured end-to-end experiment. Real reward oracle (dense-reward option), real seeded NL->regex dataset, real HF causal-LM backend (train/infer/reference logprobs), real peft LoRA/DoRA adapters, real torch GRPO + IcePop-gated objective mirroring the float reference, a real RL training loop with SFT warmup and checkpointing, and an experiment CLI that measures LoRA vs DoRA vs IcePop-stabilized GRPO (plus GRPO and SFT baselines) on the verifiable oracle, producing RESULTS.md + plots. Preserve hexagonal invariants and NFR2 (base import/test suite needs no ml). Julia/Mojo remain capability-gated stubs (not installed).",
-  "status": "completed",
-  "feature_order": ["FEAT-001", "FEAT-002", "FEAT-003"],
+  "status": "in_progress",
+  "feature_order": ["FEAT-001", "FEAT-002", "FEAT-003", "FEAT-004"],
   "blocked_reason": null,
   "verification": {
     "build": "pass",

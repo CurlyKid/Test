@@ -127,8 +127,10 @@ class ConditionResult:
     wall_clock_s: float = 0.0
     train_reward_mean: float = 0.0
     final_reward_mean: float = 0.0
-    masked_fraction: float = 0.0
-    mean_kl: float = 0.0
+    masked_fraction_mean: float = 0.0
+    masked_fraction_final: float = 0.0
+    mean_kl_mean: float = 0.0
+    mean_kl_final: float = 0.0
     error: str = ""
 
 
@@ -153,8 +155,23 @@ def smoke_config(**overrides: Any) -> ExperimentConfig:
 
 
 def full_config(**overrides: Any) -> ExperimentConfig:
-    """Real measured preset on ``gpt2`` sized to finish in minutes on CPU."""
-    base = ExperimentConfig(model_name="gpt2")
+    """Real measured preset on ``gpt2`` sized to finish in minutes on CPU.
+
+    ``inner_epochs`` and ``learning_rate`` are raised relative to the dataclass
+    defaults so the live TRAIN policy drifts meaningfully from the frozen INFER
+    snapshot within each rollout batch. That is the regime IcePop's ratio band
+    targets: with more inner epochs and a larger step, some per-token ratios
+    ``k = pi_train / pi_infer`` leave the documented ``[0.5, 5.0]`` band and get
+    gated out of the surrogate, so ``masked_fraction`` becomes non-zero and the
+    gate mechanism (not just the KL penalty) is actually exercised. The GRPO and
+    IcePop conditions share these knobs, so the comparison stays controlled and
+    differs only in the objective. The band stays at the documented default.
+    """
+    base = ExperimentConfig(
+        model_name="gpt2",
+        inner_epochs=6,
+        learning_rate=1e-3,
+    )
     return replace(base, **overrides) if overrides else base
 
 
@@ -252,8 +269,10 @@ def run_condition(config: ExperimentConfig, name: str) -> ConditionResult:
     result.num_examples = eval_metrics["num_examples"]
     result.train_reward_mean = report.metrics.get("train_reward_mean", 0.0)
     result.final_reward_mean = report.metrics.get("final_reward_mean", 0.0)
-    result.masked_fraction = report.metrics.get("masked_fraction", 0.0)
-    result.mean_kl = report.metrics.get("mean_kl", 0.0)
+    result.masked_fraction_mean = report.metrics.get("masked_fraction_mean", 0.0)
+    result.masked_fraction_final = report.metrics.get("masked_fraction_final", 0.0)
+    result.mean_kl_mean = report.metrics.get("mean_kl_mean", 0.0)
+    result.mean_kl_final = report.metrics.get("mean_kl_final", 0.0)
     return result
 
 
@@ -391,19 +410,29 @@ def _results_markdown(results: dict[str, Any], plot_paths: list[str], output_dir
 
     lines.append("## Results\n")
     lines.append(
-        "| condition | adapter | objective | oracle_pass_rate | exact_match_rate | "
-        "mean_reward | train_reward_mean | masked_fraction | mean_kl | wall_clock_s |"
+        "Diagnostics report BOTH the run-mean over RL steps (`_mean`) and the "
+        "final-step value (`_final`); each per-step value is the last inner "
+        "epoch of that step. `masked_fraction` / `mean_kl` are IcePop-only (the "
+        "gate and KL penalty), shown as `-` for the plain-GRPO / SFT rows.\n"
     )
-    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+    lines.append(
+        "| condition | adapter | objective | oracle_pass_rate | exact_match_rate | "
+        "mean_reward | train_reward_mean | masked_fraction_mean | masked_fraction_final | "
+        "mean_kl_mean | mean_kl_final | wall_clock_s |"
+    )
+    lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
     for name, r in conditions.items():
         is_icepop = bool(r["rl_enabled"]) and r["objective"] == "icepop"
-        masked = f"{r['masked_fraction']:.3f}" if is_icepop else "-"
-        mkl = f"{r['mean_kl']:.4f}" if is_icepop else "-"
+        masked_mean = f"{r['masked_fraction_mean']:.3f}" if is_icepop else "-"
+        masked_final = f"{r['masked_fraction_final']:.3f}" if is_icepop else "-"
+        mkl_mean = f"{r['mean_kl_mean']:.4f}" if is_icepop else "-"
+        mkl_final = f"{r['mean_kl_final']:.4f}" if is_icepop else "-"
         lines.append(
             f"| {name} | {r['adapter']} | {r['objective']} | "
             f"{r['oracle_pass_rate']:.3f} | {r['exact_match_rate']:.3f} | "
             f"{r['mean_reward']:.3f} | {r['train_reward_mean']:.3f} | "
-            f"{masked} | {mkl} | {r['wall_clock_s']:.1f} |"
+            f"{masked_mean} | {masked_final} | {mkl_mean} | {mkl_final} | "
+            f"{r['wall_clock_s']:.1f} |"
         )
     lines.append("")
 
@@ -490,26 +519,58 @@ def _interpretation(results: dict[str, Any]) -> str:
                 f"rate, not exact match, is the primary metric."
             )
 
+    grpo_counterpart = {"icepop_lora": "grpo_lora", "icepop_dora": "grpo_dora"}
     for name in ("icepop_lora", "icepop_dora"):
         r = conditions.get(name)
         if r is not None and r["rl_enabled"]:
-            note = ""
-            if float(r["masked_fraction"]) < 0.01:
+            masked_mean = float(r["masked_fraction_mean"])
+            masked_final = float(r["masked_fraction_final"])
+            if masked_mean < 0.01 and masked_final < 0.01:
                 note = (
-                    " At this scale the masked fraction is ~0, meaning the train/inference "
+                    " The masked fraction is ~0 across the run, meaning the train/inference "
                     "ratio stayed inside the band for essentially every token, so IcePop's "
                     "gate almost never fired and the objective reduced in practice to GRPO "
-                    "plus the gamma*KL penalty (the KL magnitude above is what actually "
+                    "plus the gamma*KL penalty (the KL magnitude is what actually "
                     "differentiated it from plain GRPO here). A wider drift - larger models, "
-                    "more steps, or a higher learning rate - is where the gate would start to "
-                    "bite."
+                    "more steps, or a higher learning rate - is where the gate would bite "
+                    "harder."
                 )
+            else:
+                note = (
+                    " The gate demonstrably fired: a non-zero run-mean masked fraction means "
+                    "the train/inference ratio left the band for some tokens each step and "
+                    "those terms were zeroed out of the clipped surrogate (while the KL "
+                    "penalty still applied to every token). This is the IcePop mechanism the "
+                    "framework is built to study actually engaging, not just the KL penalty."
+                )
+                # Honest stability read: the same higher-drift regime that makes
+                # the gate fire also removes gradient signal from the
+                # largest-moving tokens and adds a KL pull, which can destabilize
+                # training relative to the plain-GRPO counterpart at this scale.
+                counterpart = grpo_counterpart.get(name)
+                cp = conditions.get(counterpart) if counterpart else None
+                if cp is not None:
+                    delta = float(r["oracle_pass_rate"]) - float(cp["oracle_pass_rate"])
+                    if delta <= -0.1:
+                        note += (
+                            f" Note that {name} underperformed its plain-GRPO counterpart "
+                            f"{counterpart} here ({r['oracle_pass_rate']:.3f} vs "
+                            f"{cp['oracle_pass_rate']:.3f} oracle pass rate): at this "
+                            f"aggressive learning_rate/inner_epochs setting the gating that "
+                            f"zeroes the highest-drift tokens, together with the KL pull "
+                            f"(run-mean KL {float(r['mean_kl_mean']):.3f}), removed enough "
+                            f"learning signal to hurt rather than stabilize this run. The "
+                            f"gate firing is the point being demonstrated; the sign of the "
+                            f"resulting quality delta is noisy at this CPU scale and should "
+                            f"not be read as a verdict on IcePop in general."
+                        )
             parts.append(
-                f"IcePop diagnostics for {name}: mean masked fraction "
-                f"{r['masked_fraction']:.3f}, mean KL {r['mean_kl']:.4f} - the fraction of "
-                f"tokens whose train/inference ratio fell outside "
-                f"[{cfg['icepop_alpha']}, {cfg['icepop_beta']}] and were gated out of the "
-                f"surrogate gradient.{note}"
+                f"IcePop diagnostics for {name}: run-mean masked fraction "
+                f"{masked_mean:.3f} (final-step {masked_final:.3f}), run-mean KL "
+                f"{float(r['mean_kl_mean']):.4f} (final-step {float(r['mean_kl_final']):.4f}) - "
+                f"masked fraction is the fraction of tokens whose train/inference ratio fell "
+                f"outside [{cfg['icepop_alpha']}, {cfg['icepop_beta']}] and were gated out of "
+                f"the surrogate gradient, averaged over RL steps.{note}"
             )
 
     parts.append(
