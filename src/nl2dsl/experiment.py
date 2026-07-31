@@ -157,20 +157,34 @@ def smoke_config(**overrides: Any) -> ExperimentConfig:
 def full_config(**overrides: Any) -> ExperimentConfig:
     """Real measured preset on ``gpt2`` sized to finish in minutes on CPU.
 
-    ``inner_epochs`` and ``learning_rate`` are raised relative to the dataclass
-    defaults so the live TRAIN policy drifts meaningfully from the frozen INFER
-    snapshot within each rollout batch. That is the regime IcePop's ratio band
-    targets: with more inner epochs and a larger step, some per-token ratios
-    ``k = pi_train / pi_infer`` leave the documented ``[0.5, 5.0]`` band and get
-    gated out of the surrogate, so ``masked_fraction`` becomes non-zero and the
-    gate mechanism (not just the KL penalty) is actually exercised. The GRPO and
-    IcePop conditions share these knobs, so the comparison stays controlled and
+    The regime is tuned so the RL comparison is INFORMATIVE, which requires two
+    things at once:
+
+    * **RL headroom.** ``sft_warmup_steps`` is deliberately short so the shared
+      SFT baseline lands clearly BELOW the oracle-pass ceiling. If the warmup
+      already solved the task (pass rate 1.0), every RL condition would start
+      saturated and the comparison could only show maintenance or collapse, not
+      improvement. A sub-ceiling baseline leaves room for RL to move in either
+      direction.
+    * **A firing IcePop gate.** ``inner_epochs`` and a moderate
+      ``learning_rate`` are set so the live TRAIN policy drifts from the frozen
+      INFER snapshot within each rollout batch. Some per-token ratios
+      ``k = pi_train / pi_infer`` then leave the documented ``[0.5, 5.0]`` band
+      and get gated out of the surrogate, so ``masked_fraction`` is non-zero and
+      the gate mechanism (not just the KL penalty) is exercised. The learning
+      rate is moderate (``5e-4``) rather than aggressive (``1e-3``) so the gate
+      still fires without driving the LoRA condition straight to collapse.
+
+    The GRPO and IcePop conditions share every knob (seed, corpus, warmup,
+    ``inner_epochs``, ``learning_rate``), so the comparison stays controlled and
     differs only in the objective. The band stays at the documented default.
     """
     base = ExperimentConfig(
         model_name="gpt2",
         inner_epochs=6,
-        learning_rate=1e-3,
+        learning_rate=5e-4,
+        rl_steps=24,
+        sft_warmup_steps=20,
     )
     return replace(base, **overrides) if overrides else base
 
@@ -477,9 +491,44 @@ def _interpretation(results: dict[str, Any]) -> str:
         parts.append(
             f"The SFT-warmed baseline (pre-RL) reaches an oracle pass rate of "
             f"{baseline:.3f} and an exact-match rate of "
-            f"{rate('sft_baseline', 'exact_match_rate'):.3f}. Every RL condition starts "
-            f"from this same warmup, so any movement is attributable to the RL method."
+            f"{rate('sft_baseline', 'exact_match_rate'):.3f}. The warmup is deliberately "
+            f"short so this shared baseline sits BELOW the oracle-pass ceiling, leaving "
+            f"headroom for RL to improve; every RL condition starts from this same warmup, "
+            f"so any movement is attributable to the RL method."
         )
+        # Report explicitly whether each RL condition improved on, matched, or
+        # fell below the shared SFT baseline (feature step 4).
+        rl_names = [
+            name
+            for name, r in conditions.items()
+            if r["rl_enabled"] and rate(name, "oracle_pass_rate") is not None
+        ]
+        improved = [n for n in rl_names if rate(n, "oracle_pass_rate") > baseline]  # type: ignore[operator]
+        regressed = [n for n in rl_names if rate(n, "oracle_pass_rate") < baseline]  # type: ignore[operator]
+        matched = [n for n in rl_names if rate(n, "oracle_pass_rate") == baseline]
+        segs: list[str] = []
+        if improved:
+            segs.append(
+                "improved on the baseline: "
+                + ", ".join(f"{n}={rate(n, 'oracle_pass_rate'):.3f}" for n in improved)
+            )
+        if matched:
+            segs.append(
+                "matched the baseline: "
+                + ", ".join(f"{n}={rate(n, 'oracle_pass_rate'):.3f}" for n in matched)
+            )
+        if regressed:
+            segs.append(
+                "fell below the baseline: "
+                + ", ".join(f"{n}={rate(n, 'oracle_pass_rate'):.3f}" for n in regressed)
+            )
+        if segs:
+            parts.append(
+                "Relative to that "
+                f"{baseline:.3f} baseline oracle pass rate, the RL conditions "
+                + "; ".join(segs)
+                + "."
+            )
 
     def compare(a: str, b: str, label: str) -> None:
         ra, rb = rate(a, "oracle_pass_rate"), rate(b, "oracle_pass_rate")
@@ -556,7 +605,7 @@ def _interpretation(results: dict[str, Any]) -> str:
                             f" Note that {name} underperformed its plain-GRPO counterpart "
                             f"{counterpart} here ({r['oracle_pass_rate']:.3f} vs "
                             f"{cp['oracle_pass_rate']:.3f} oracle pass rate): at this "
-                            f"aggressive learning_rate/inner_epochs setting the gating that "
+                            f"moderate learning_rate/inner_epochs setting the gating that "
                             f"zeroes the highest-drift tokens, together with the KL pull "
                             f"(run-mean KL {float(r['mean_kl_mean']):.3f}), removed enough "
                             f"learning signal to hurt rather than stabilize this run. The "
