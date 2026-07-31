@@ -1,0 +1,487 @@
+# nl2dsl Design Document
+
+Status: initial design pass. Real implementations land behind the ports
+incrementally in later passes (see section 10). This document is the
+authoritative source for requirements, architecture, port and adapter
+contracts, the IcePop RL-stabilizer specification, and the Mojo/Julia failover
+strategy. It is kept consistent with the package layout that the code features
+implement.
+
+## 1. Overview and Goals
+
+nl2dsl is a research framework for fine-tuning a small language model on a
+narrow, VERIFIABLE task: natural-language to DSL translation. The target DSL is
+deliberately small and checkable, for example regular expressions, a SQL
+subset, or a compact configuration grammar. Because a correct output can be
+confirmed by an oracle (compile the regex and test it against labeled strings,
+execute the SQL against a fixture database and compare result sets, or parse
+and validate the config against a schema), the reward signal is objective
+rather than a learned or subjective proxy.
+
+The core goal is measurability. When the reward is an oracle-checked pass or
+fail signal, we can compare fine-tuning strategies head to head on the same
+task and read off real differences:
+
+- LoRA (Low-Rank Adaptation) as a parameter-efficient fine-tuning strategy.
+- DoRA (Weight-Decomposed Low-Rank Adaptation) as a swappable alternative.
+- IcePop as an RL-stage stabilizer layered on a GRPO-style objective.
+
+Every strategy runs against the same verifiable oracle, the same datasets, and
+the same eval harness, so LoRA vs DoRA vs IcePop comparisons reflect the method
+and not incidental differences in reward shaping.
+
+Secondary goal: keep the architecture clean enough that new DSL targets, new
+PEFT strategies, and new accelerator backends slot in without touching the
+domain core.
+
+## 2. Requirements
+
+### 2.1 Functional requirements
+
+- FR1: Support LoRA and DoRA as swappable PEFT/adapter strategies behind a
+  single port, selectable by configuration without domain code changes.
+- FR2: Provide a verifiable RewardPort: a deterministic oracle that maps a
+  candidate DSL string plus a task specification to an objective score (for
+  example exact match and/or oracle-pass rate).
+- FR3: Support a GRPO-style RL objective and allow IcePop to decorate it as an
+  RL-stage stabilizer with per-token masking of the train/inference probability
+  ratio, gradient clipping, and a KL penalty.
+- FR4: Expose IcePop bounds (alpha, beta), the KL weight (gamma), and the
+  clipping range as configuration, with defaults alpha=0.5 and beta=5.0.
+- FR5: Provide an evaluation harness that scores NL to DSL outputs through the
+  oracle and reports metrics that make LoRA/DoRA/IcePop runs directly
+  comparable.
+- FR6: Provide a Python reference adapter for every port so the whole pipeline
+  runs end to end on the Python path alone.
+- FR7: Provide Julia and Mojo accelerator adapters behind their ports, each
+  with a mandatory Python fallback and a runtime capability check.
+
+### 2.2 Non-functional requirements
+
+- NFR1: Hexagonal (ports and adapters) architecture. The domain core is pure
+  Python and imports no ML framework and no concrete adapter.
+- NFR2: The Python reference path always works. Importing the package and
+  running the test suite must not require torch, transformers, peft, datasets,
+  Julia, or Mojo. Heavy ML dependencies are an optional `ml` extra and are
+  imported lazily inside the adapters that need them.
+- NFR3: Julia and Mojo are optional accelerators, never load-bearing. If their
+  toolchain is absent, or if Mojo's ABI, package, or language surface shifts
+  (it is early stable release), the system degrades gracefully to the Python
+  path. This invariant is enforced by tests.
+- NFR4: Determinism of the oracle. Given the same candidate and task, the
+  RewardPort returns the same score, so runs are reproducible and comparable.
+- NFR5: Typed and linted. Code is checked with ruff, black, and mypy, and
+  tested with pytest, via GitHub Actions CI on the Python reference path.
+- NFR6: Configuration over code. Strategy selection (LoRA vs DoRA, GRPO vs
+  IcePop-decorated GRPO, Python vs accelerator adapter) is driven by config.
+
+## 3. Architecture (Hexagonal / Ports and Adapters)
+
+The domain core holds the framework-agnostic fine-tuning and evaluation loop
+plus the plain data models. It depends only on the port interfaces, never on a
+concrete adapter and never on an ML framework. Concrete behavior is supplied by
+adapters that are wired in at the edges. Swapping LoRA for DoRA, GRPO for
+IcePop-decorated GRPO, or a Python adapter for a Julia/Mojo accelerator is a
+wiring decision, not a domain change.
+
+```
+                       +-----------------------------+
+                       |        Domain core          |
+                       |  (pure Python, no framework |
+                       |   imports; training/eval    |
+                       |   loop + data models)       |
+                       +--------------+--------------+
+                                      |
+                     depends only on port interfaces
+                                      |
+      +----------------+----------------+----------------+----------------+----------------+
+      |                |                |                |                |                |
+ AdapterPort      RewardPort     RLObjectivePort    TrainerPort     DatasetPort   ModelBackendPort
+      |                |                |                |                |                |
+      +----------------+----------------+--------+-------+----------------+----------------+
+                                                 |
+                              adapters implement the ports
+                                                 |
+        +----------------------------+-----------+-----------+---------------------------+
+        |                            |                       |                           |
+   adapters/python              adapters/julia          adapters/mojo
+   (always-works                (optional accelerator:  (optional accelerator:
+    reference impl of            numerically heavy       hot-path kernels via
+    every port)                  eval / optimizer        FFI/GPU)
+                                 experiments)
+        |                            |                       |
+        |                    Python fallback +       Python fallback +
+        |                    capability check         capability check
+        +----------------------------+-----------------------+
+                                      |
+                                 capability.py
+                        (runtime probe -> available /
+                         unavailable -> select adapter
+                         or fall back to Python)
+```
+
+The six ports are the only contract between the hexagon interior and the
+outside world.
+
+- AdapterPort: PEFT/adapter strategy. LoRA and DoRA are swappable
+  implementations. Injects and manages the trainable adapter parameters on top
+  of a frozen base model.
+- RewardPort: the verifiable NL to DSL oracle/checker. Turns a candidate DSL
+  string and a task specification into an objective, deterministic score.
+- RLObjectivePort: the RL loss. A GRPO baseline, optionally decorated by IcePop
+  (per-token ratio masking, clipping, KL penalty) with configurable alpha and
+  beta bounds.
+- TrainerPort: drives the optimization loop (forward, objective, backward,
+  optimizer step, checkpointing).
+- DatasetPort: supplies NL to DSL examples and task specifications, batched for
+  training and evaluation.
+- ModelBackendPort: wraps the underlying model runtime (load, generate,
+  log-probabilities under the train and inference policies).
+
+## 4. Port Contracts
+
+The signatures below are pseudocode expressed as Python `Protocol` classes.
+They define the intended shape of the interfaces that the port module
+implements; concrete types (tensors, config dataclasses) are refined when the
+port code lands, but the method names, direction of data flow, and invariants
+are fixed here.
+
+### 4.1 AdapterPort
+
+```python
+class AdapterPort(Protocol):
+    name: str  # e.g. "lora", "dora"
+
+    def apply(self, model: Model, config: AdapterConfig) -> Model:
+        """Wrap a frozen base model with trainable adapter parameters."""
+
+    def trainable_parameters(self, model: Model) -> Iterable[Parameter]:
+        """Return only the adapter parameters the optimizer should update."""
+
+    def merge(self, model: Model) -> Model:
+        """Optionally fold adapter weights back into the base weights."""
+
+    def state_dict(self, model: Model) -> Mapping[str, Any]:
+        """Serialize adapter-only state for checkpointing."""
+```
+
+Invariants: only adapter parameters are trainable; the base weights stay
+frozen. LoRA and DoRA are interchangeable implementations selected by config.
+
+### 4.2 RewardPort
+
+```python
+class RewardPort(Protocol):
+    def score(self, candidate: str, task: TaskSpec) -> RewardResult:
+        """Oracle-check one candidate DSL string; deterministic."""
+
+    def batch_score(
+        self, candidates: Sequence[str], tasks: Sequence[TaskSpec]
+    ) -> Sequence[RewardResult]:
+        """Vectorized convenience over score()."""
+```
+
+`RewardResult` carries at least a scalar reward and a boolean `passed`.
+Invariants: deterministic (same input, same output), side-effect free, and no
+dependence on the model or policy. This is what makes runs comparable.
+
+### 4.3 RLObjectivePort
+
+```python
+class RLObjectivePort(Protocol):
+    def compute(self, batch: RolloutBatch, stats: PolicyStats) -> ObjectiveOutput:
+        """Return the scalar loss plus diagnostics for one update step."""
+```
+
+`PolicyStats` exposes per-token train and inference log-probabilities (so the
+ratio k can be formed), advantages, and reference-policy log-probabilities (for
+the KL term). The GRPO baseline implements this port directly; IcePop is a
+decorator that wraps a GRPO instance and applies per-token masking, clipping,
+and the KL penalty (see section 5). Invariant: masked tokens contribute no
+gradient.
+
+### 4.4 TrainerPort
+
+```python
+class TrainerPort(Protocol):
+    def train(
+        self,
+        model: Model,
+        data: DatasetPort,
+        objective: RLObjectivePort,
+        reward: RewardPort,
+        config: TrainConfig,
+    ) -> TrainReport:
+        """Run the optimization loop; returns metrics and checkpoints."""
+```
+
+Invariant: the trainer orchestrates ports only; it holds no framework-specific
+logic that could not be swapped by choosing a different adapter.
+
+### 4.5 DatasetPort
+
+```python
+class DatasetPort(Protocol):
+    def train_batches(self, config: DataConfig) -> Iterator[Batch]: ...
+    def eval_examples(self, config: DataConfig) -> Iterator[Example]: ...
+```
+
+`Example` pairs a natural-language prompt with a `TaskSpec` the RewardPort can
+check. Invariant: train and eval splits are disjoint and reproducible.
+
+### 4.6 ModelBackendPort
+
+```python
+class ModelBackendPort(Protocol):
+    def load(self, config: ModelConfig) -> Model: ...
+    def generate(self, model: Model, prompts: Sequence[str]) -> Sequence[str]: ...
+    def logprobs(
+        self, model: Model, sequences: Sequence[Sequence[int]], policy: Policy
+    ) -> LogProbs:
+        """Per-token log-probabilities under the train or inference policy."""
+```
+
+Invariant: `logprobs` can be evaluated under both the train policy and the
+inference policy, which is what lets the objective form the per-token ratio k.
+
+## 5. IcePop Specification
+
+IcePop is an RL-stage stabilizer. It originates from the Ring-1T
+trillion-parameter Mixture-of-Experts model (Team et al., 21 Oct 2025).
+Reference: https://www.emergentmind.com/topics/icepop
+
+Motivation: during RL fine-tuning the policy that generates rollouts (the
+inference policy) and the policy being optimized (the train policy) can drift
+apart, especially with large or sharded models, which makes the importance
+ratio explode or vanish and destabilizes the update. IcePop bounds that
+discrepancy at the per-token level.
+
+### 5.1 Token-wise ratio
+
+For rollout `i` and token position `t`, define the train/inference probability
+ratio:
+
+```
+k_{i,t} = pi_train(y_{i,t} | ...) / pi_infer(y_{i,t} | ...)
+```
+
+that is, k = pi_train / pi_infer.
+
+### 5.2 Masking function
+
+IcePop keeps the ratio only when it lies inside a configurable band and zeroes
+it otherwise:
+
+```
+M(k) = k        if k in [alpha, beta]
+M(k) = 0        otherwise
+```
+
+Default bounds are alpha=0.5 and beta=5.0 (configurable). Tokens whose ratio
+falls outside the band are masked, so they contribute no gradient to the
+update. This bounds the train/inference discrepancy that any single token can
+inject.
+
+### 5.3 Objective
+
+IcePop decorates a GRPO-style objective. Over a dataset D, for each prompt x we
+sample a group of G rollouts from the inference policy and average per token:
+
+```
+J_IcePop(theta) =
+  E_{x~D, {y_i}~pi_infer}[
+    (1/G) sum_{i=1}^{G} (1/|y_i|) sum_{t=1}^{|y_i|} {
+        M(k_{i,t}, alpha, beta) * f_clip(r_{i,t} * A_hat_{i,t})
+        - gamma * D_KL(pi_theta || pi_ref)
+    }
+  ]
+```
+
+where:
+
+- `M(k_{i,t}, alpha, beta)` is the per-token mask from section 5.2.
+- `f_clip` is the GRPO/PPO-style clipping function on the policy-ratio times
+  advantage term.
+- `r_{i,t}` is the per-token policy ratio and `A_hat_{i,t}` the estimated
+  advantage.
+- `gamma` weights the KL penalty `D_KL(pi_theta || pi_ref)` against a reference
+  policy.
+
+### 5.4 Gradient behavior and trade-off
+
+Masked tokens contribute no gradient, which bounds the train/inference
+discrepancy and stabilizes the RL stage. Combined with the clipping term and
+the KL penalty, this keeps updates well behaved even when the two policies
+diverge. The trade-off is that overly aggressive masking (a band that is too
+narrow) suppresses rare-but-informative signal, discarding useful gradient
+along with the noise. For that reason the bounds alpha and beta must be
+configurable rather than hard-coded, and the defaults (alpha=0.5, beta=5.0) are
+a starting point to be tuned per task.
+
+### 5.5 Integration via RLObjectivePort
+
+IcePop is not a separate training path. It decorates the GRPO baseline through
+the RLObjectivePort (section 4.3): a GRPO objective implements the port, and
+the IcePop decorator wraps it, computing k per token from the train and
+inference log-probabilities exposed by `PolicyStats`, applying `M`, then the
+clip term, then subtracting the KL penalty. Selecting plain GRPO vs
+IcePop-decorated GRPO is a configuration choice, so LoRA/DoRA/IcePop
+comparisons stay controlled.
+
+## 6. Adapters
+
+Adapters implement the ports and are grouped by backend language under
+`src/nl2dsl/adapters/`.
+
+### 6.1 Python reference adapters (`adapters/python`)
+
+The always-works baseline: a Python/PyTorch plus Hugging Face reference
+implementation of every port. LoRA and DoRA AdapterPort implementations
+(delegating to peft where appropriate), the oracle-based RewardPort, the GRPO
+baseline and IcePop decorator for RLObjectivePort, the TrainerPort loop, a
+DatasetPort over the NL to DSL corpora, and a ModelBackendPort over the HF
+runtime. Heavy ML dependencies are imported lazily so the core package still
+imports without the `ml` extra installed. This path requires no Julia and no
+Mojo and is the one exercised by CI.
+
+### 6.2 Julia adapter stub (`adapters/julia`)
+
+Optional accelerator for numerically heavy work: eval scoring at scale and
+optimizer experiments. It sits behind its port with a mandatory Python fallback
+and a startup capability check. Stub only in this pass; when the Julia
+toolchain is absent the port transparently uses the Python implementation.
+
+### 6.3 Mojo adapter stub (`adapters/mojo`)
+
+Optional accelerator for hot-path kernels: adapter matmuls and the per-token
+ratio masking in IcePop, via FFI and GPU access, which is where Mojo is
+strongest. It sits behind its port with a mandatory Python fallback and a
+startup capability check. Stub only in this pass. Because Mojo is early stable
+release, this adapter is treated as replaceable (see section 7).
+
+Every Julia and Mojo adapter therefore has a one-to-one Python counterpart
+behind the same port, guaranteeing that no capability is available only through
+an accelerator.
+
+## 7. Mojo/Julia Failover Strategy
+
+Principle and tested architectural invariant: "Mojo/Julia are optional
+accelerators, never load-bearing." No feature is reachable only through an
+accelerator; the Python fallback path is always present and is exercised by the
+test suite, and the capability-detection logic is unit-tested.
+
+### 7.1 Capability detection
+
+At startup a probe in `src/nl2dsl/capability.py` checks whether each optional
+backend is usable. The check answers a simple contract:
+
+```
+probe(backend) -> available | unavailable
+```
+
+For Julia the probe verifies the runtime and the required package versions are
+importable. For Mojo the probe verifies the toolchain is present and that the
+ABI/package surface the adapter expects is intact. The probe is defensive: any
+error, missing toolchain, or version/ABI mismatch resolves to `unavailable`
+rather than propagating.
+
+### 7.2 Adapter selection with fallback
+
+Given the probe result the wiring selects an implementation per port:
+
+```
+if probe(backend) == available:
+    use the accelerator adapter for that port
+else:
+    fall back to the Python reference adapter
+```
+
+Selection is per port and per backend, so a working Julia install can
+accelerate eval while the Mojo path stays on the Python fallback, or vice
+versa. The domain core is unaware of which implementation was chosen; it only
+sees the port.
+
+### 7.3 Handling Mojo's early-stable churn
+
+Mojo is in early stable release and its packages, ABI, or language surface may
+change erratically. The strategy treats Mojo as a substitutable accelerator:
+because every Mojo adapter has a mandatory Python fallback and the capability
+check downgrades to `unavailable` on any mismatch, a disruptive Mojo change
+degrades the system to the Python path instead of breaking it. If Mojo churn
+becomes too costly to maintain, the Mojo adapters can be retired without any
+change to the domain core or the ports. The same reasoning applies to Julia.
+
+## 8. Evaluation Harness
+
+The evaluation harness lives at `src/nl2dsl/eval/harness.py` (skeleton in this
+pass). It closes the loop that makes strategy comparison meaningful:
+
+1. Pull eval examples (NL prompt plus `TaskSpec`) from the DatasetPort.
+2. Generate candidate DSL strings via the ModelBackendPort under the model
+   being evaluated.
+3. Score each candidate through the RewardPort oracle, which is deterministic
+   and objective (compile/execute/parse and check against labels).
+4. Aggregate metrics that are directly comparable across strategies, primarily
+   oracle-pass rate (fraction of candidates the oracle accepts) and exact-match
+   rate against reference DSL, plus reward summaries.
+
+Because the reward is oracle-checked rather than a learned proxy, running the
+harness on a LoRA model, a DoRA model, and an IcePop-stabilized model on the
+same eval split yields an apples-to-apples comparison. The harness is the
+single measurement point for all three strategies.
+
+## 9. Repository Layout
+
+The tree below mirrors the actual `src/` layout. Files marked (skeleton) or
+(stub) are populated by later features.
+
+```
+.
+|-- DESIGN.md                         # this document
+|-- README.md
+|-- pyproject.toml                    # uv + hatchling; [dev] and optional [ml] extras
+|-- .python-version
+|-- .gitignore
+|-- .github/
+|   `-- workflows/
+|       `-- ci.yml                    # ruff, black, mypy, pytest on the Python path
+|-- src/
+|   `-- nl2dsl/
+|       |-- __init__.py               # package version and docstring
+|       |-- capability.py             # runtime probe / fallback selection (skeleton)
+|       |-- domain/                   # pure-Python core loop + data models (no framework imports)
+|       |-- ports/                    # the six port interfaces
+|       |-- eval/
+|       |   `-- harness.py            # oracle-based eval harness (skeleton)
+|       `-- adapters/
+|           |-- python/               # always-works reference impl of every port
+|           |-- julia/                # optional Julia accelerator (stub + Python fallback)
+|           `-- mojo/                 # optional Mojo accelerator (stub + Python fallback)
+`-- tests/                            # pytest suite; runs on the Python path with no ml/Julia/Mojo
+```
+
+Note: `capability.py` and `eval/harness.py` are named here as the agreed
+locations; their code lands with the port and adapter features.
+
+## 10. Roadmap / Incremental Fill-in
+
+Real implementations arrive behind the ports incrementally so the scaffold
+stays green at every step:
+
+1. Scaffold and tooling: buildable package, CI, lint/type/test baseline (done).
+2. This design document (this pass).
+3. Port interfaces: the six Protocol/ABC contracts from section 4, plus the
+   capability-check contract from section 7.
+4. Python reference adapters: LoRA and DoRA AdapterPort, oracle RewardPort,
+   GRPO baseline and IcePop decorator for RLObjectivePort, TrainerPort,
+   DatasetPort, ModelBackendPort, and the eval harness. This is the first end
+   to end runnable path.
+5. Julia and Mojo accelerator adapters: real kernels behind the existing ports,
+   each guarded by the capability check and the Python fallback, with tests
+   asserting the "never load-bearing" invariant.
+6. Experiments: LoRA vs DoRA vs IcePop runs measured through the eval harness
+   on the verifiable oracle.
+
+Each step preserves the invariants in section 2: the domain core stays pure,
+the Python reference path always works, and Julia/Mojo remain optional
+accelerators.
