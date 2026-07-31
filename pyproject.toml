@@ -27,6 +27,7 @@ ml = [
     "transformers",
     "peft",
     "datasets",
+    "matplotlib",
 ]
 dev = [
     "pytest",
@@ -62,7 +63,7 @@ warn_redundant_casts = true
 no_implicit_optional = true
 
 [[tool.mypy.overrides]]
-module = ["torch.*", "transformers.*", "peft.*", "datasets.*"]
+module = ["torch.*", "transformers.*", "peft.*", "datasets.*", "matplotlib.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

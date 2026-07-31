@@ -536,8 +536,85 @@ stays green at every step:
    each guarded by the capability check and the Python fallback, with tests
    asserting the "never load-bearing" invariant.
 6. Experiments: LoRA vs DoRA vs IcePop runs measured through the eval harness
-   on the verifiable oracle.
+   on the verifiable oracle (done -- see section 11).
 
 Each step preserves the invariants in section 2: the domain core stays pure,
 the Python reference path always works, and Julia/Mojo remain optional
 accelerators.
+
+## 11. Experiment Entry Point
+
+The end-to-end experiment lives at `src/nl2dsl/experiment.py` (runnable as
+`python -m nl2dsl.experiment` or `python -m nl2dsl`). It is an `ml`-only entry
+point: it is NOT imported by the domain core or the ports, so it may import
+`torch`/`matplotlib` at module top without violating NFR2 (the core still
+imports with only the base install; this is verified by
+`tests/test_fallback_invariant.py`). `matplotlib` is part of the `[ml]` extra
+and is used only here for headless plotting (`matplotlib.use("Agg")`); plotting
+is wrapped so a plotting failure never aborts the run (metrics.json and
+RESULTS.md are always produced).
+
+### 11.1 Configuration and presets
+
+`ExperimentConfig` is a frozen dataclass holding every knob (model name, seed,
+dataset sizes, adapter rank/alpha/target modules, RL steps, group size `G`,
+inner epochs `K`, learning rate, sampling params, IcePop alpha/beta/kl_coeff/clip,
+SFT warmup steps, output dir, condition list). Two presets are provided:
+
+- `smoke` -- `sshleifer/tiny-gpt2`, tiny sizes, 1 RL step. For CI/quick verify
+  (the ml-gated `tests/test_experiment_smoke.py` runs it).
+- `full` -- `gpt2`, learnable sizes, sized to finish the whole matrix in a few
+  minutes per condition on CPU.
+
+CLI flags: `--preset {smoke,full}`, `--model`, `--steps`, `--output-dir`,
+`--seed`, `--conditions` (comma-separated subset).
+
+### 11.2 Conditions
+
+All conditions are driven from the SAME seed and dataset and share a common SFT
+warmup, so measured differences reflect the METHOD (adapter kind and objective),
+not the data or the init schedule:
+
+1. `sft_baseline` -- evaluate the SFT-warmed model before RL (`rl_steps=0`); the
+   pre-RL reference point.
+2. `grpo_lora` -- plain GRPO + LoRA.
+3. `grpo_dora` -- plain GRPO + DoRA.
+4. `icepop_lora` -- IcePop-decorated GRPO + LoRA.
+5. `icepop_dora` -- IcePop-decorated GRPO + DoRA.
+
+Each RL condition builds model+adapter, runs the shared SFT warmup, runs RL via
+the `HfTrainer` (TrainerPort), then evaluates on the held-out eval split through
+the `EvalHarness`/oracle (section 8).
+
+### 11.3 Reward: partial credit for RL, strict verdict for pass rate
+
+The `VerifiableRewardOracle` (section 4.2) supports an opt-in `partial_credit`
+mode used for the dense RL reward: the regex checker returns a graded fractional
+score equal to the proportion of labeled examples handled correctly (positives
+matched plus negatives rejected), giving a smoother learning signal. Partial
+credit does NOT relax the verdict: `passed` still requires every positive
+matched and every negative rejected, so the reported `oracle_pass_rate` stays a
+strict pass/fail rate even when the same graded oracle supplies `mean_reward`.
+
+### 11.4 Train / infer / reference policy mechanism
+
+The experiment relies on the mechanism documented in section 5.6: INFER
+(behavior) log-probs are captured once at rollout time and detached; TRAIN
+log-probs are recomputed each inner epoch with autograd from the current adapter
+params so the ratio `k = pi_train / pi_infer` drifts from 1 as the policy moves;
+REFERENCE log-probs come from the base model with the PEFT adapter disabled and
+back the `gamma * KL` penalty. The differentiable `grpo_loss`/`icepop_loss`
+(`adapters/python/torch_objective.py`) mirror the pure-Python reference and gate
+the surrogate with `G(k)` (a stop-gradient 0/1 mask), never `M(k) = k`.
+
+### 11.5 Outputs
+
+The run writes a machine-readable `results/metrics.json` (config plus per-
+condition `oracle_pass_rate`, `exact_match_rate`, `mean_reward`,
+`train_reward_mean`, `masked_fraction`/`mean_kl` for IcePop, and
+`wall_clock_s`), headless bar-chart PNGs under `results/plots/`, and a
+human-readable `RESULTS.md` at the repo root with the exact config, the results
+table, referenced plots, an honest interpretation, and a reproduce command.
+Model checkpoints (`results/checkpoints/`, `runs/`, `*.pt`, `*.ckpt`) are
+gitignored; `RESULTS.md`, `results/metrics.json`, and `results/plots/*.png` are
+committed.
