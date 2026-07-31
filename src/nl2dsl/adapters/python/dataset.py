@@ -29,6 +29,20 @@ class InMemoryDataset:
         self._samples: list[Sample] = list(samples or [])
         self._examples: list[Example] = list(examples or [])
 
+    @classmethod
+    def from_regex_corpus(cls, seed: int, n_train: int, n_eval: int) -> InMemoryDataset:
+        """Build a dataset from the synthetic NL->regex corpus generator.
+
+        Convenience constructor that populates training ``samples`` and eval
+        ``examples`` from :func:`nl2dsl.adapters.python.regex_corpus.build_corpus`
+        with reproducible, disjoint splits. Imported lazily to avoid a module
+        import cycle (the corpus module builds on these domain models).
+        """
+        from nl2dsl.adapters.python.regex_corpus import build_corpus
+
+        samples, examples = build_corpus(seed=seed, n_train=n_train, n_eval=n_eval)
+        return cls(samples=samples, examples=examples)
+
     def train_batches(self, config: DataConfig) -> Iterator[Batch]:
         """Yield seeded, reproducibly shuffled batches of :class:`Sample`."""
         order = list(range(len(self._samples)))

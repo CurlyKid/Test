@@ -27,7 +27,7 @@ at least one positive example; the oracle fails closed otherwise.
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from nl2dsl.domain.models import RewardResult, TaskSpec
 
@@ -42,14 +42,25 @@ def _normalize(text: str) -> str:
 class VerifiableRewardOracle:
     """Deterministic oracle scoring candidate DSL strings (implements RewardPort)."""
 
-    def __init__(self, *, full_match: bool = True) -> None:
+    def __init__(self, *, full_match: bool = True, partial_credit: bool = False) -> None:
         """Configure the regex checker.
 
         ``full_match`` requires the compiled pattern to match a positive
         example in its entirety (``re.fullmatch``); when False a search anywhere
         in the string counts as a match.
+
+        ``partial_credit`` opts in to *dense* regex scoring for RL: when True the
+        regex checker returns a graded fractional ``score`` equal to the
+        proportion of labeled examples handled correctly (positives matched plus
+        negatives rejected, over the total labeled), giving a smoother reward
+        signal. It does NOT relax the verdict: ``passed`` still requires every
+        positive matched, every negative rejected, and at least one positive.
+        The fail-closed (no-positives), uncompilable-regex, and unsupported-kind
+        behaviors are unchanged. When False (the default) scoring is exactly the
+        original binary ``1.0``/``0.0``.
         """
         self.full_match = full_match
+        self.partial_credit = partial_credit
 
     #: DSL kinds this oracle actually implements a checker for. Anything else is
     #: rejected explicitly (fail closed) rather than silently exact-matched.
@@ -113,6 +124,9 @@ class VerifiableRewardOracle:
 
         matcher = pattern.fullmatch if self.full_match else pattern.search
 
+        if self.partial_credit:
+            return self._score_regex_partial(matcher, positives, negatives)
+
         for text in positives:
             if matcher(text) is None:
                 return RewardResult(
@@ -130,6 +144,32 @@ class VerifiableRewardOracle:
 
         total = len(positives) + len(negatives)
         return RewardResult(score=1.0, passed=True, detail=f"passed {total} labeled example(s)")
+
+    def _score_regex_partial(
+        self,
+        matcher: Callable[[str], re.Match[str] | None],
+        positives: list[str],
+        negatives: list[str],
+    ) -> RewardResult:
+        """Graded regex scoring for dense RL reward (opt-in ``partial_credit``).
+
+        ``score`` is the fraction of labeled examples handled correctly
+        (positives matched plus negatives rejected) over the total labeled.
+        ``passed`` keeps the strict semantics: every positive matched and every
+        negative rejected (there is always at least one positive here, as the
+        fail-closed guard runs first).
+        """
+        pos_correct = sum(1 for text in positives if matcher(text) is not None)
+        neg_correct = sum(1 for text in negatives if matcher(text) is None)
+        total = len(positives) + len(negatives)
+        correct = pos_correct + neg_correct
+        passed = pos_correct == len(positives) and neg_correct == len(negatives)
+        score = correct / total
+        return RewardResult(
+            score=score,
+            passed=passed,
+            detail=f"partial credit: {correct}/{total} labeled example(s) correct",
+        )
 
 
 def _string_list(value: object) -> list[str]:
