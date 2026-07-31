@@ -1,0 +1,28 @@
+{
+  "id": "FEAT-001",
+  "type": "feat",
+  "description": "Real NL->regex dataset (reproducible disjoint train/eval splits) plus dense-reward oracle enhancement. Pure-Python, NO ml extra required. This is the data + reward foundation the RL loop and experiment consume. Independent of FEAT-002 code but must land first (FEAT-002/003 depend on it).",
+  "status": "pending",
+  "steps": [
+    "Confirm baseline is green first: `cd /projects/sandbox/Test && . .venv/bin/activate && ruff check src tests && black --check src tests && mypy src && pytest -q` (expect 54 passed).",
+    "Create src/nl2dsl/adapters/python/regex_corpus.py: a deterministic, seeded synthetic NL->regex corpus generator. Provide a function `build_corpus(seed: int, n_train: int, n_eval: int) -> tuple[list[Sample], list[Example]]` (or a small class) that generates NL prompt / reference-regex pairs from a fixed set of templates with small, learnable vocabulary. Suggested templates (each produces reference regex + labeled positives/negatives the oracle can check): 'exactly N digits' -> r'\\d{N}'; 'exactly N lowercase letters' -> r'[a-z]{N}'; 'one of the words: W1, W2[, W3]' -> r'(W1|W2|W3)'; 'a lowercase word then N digits' -> r'[a-z]+\\d{N}'; 'digits then optional letters' etc. Keep prompts natural-language and consistent in phrasing. For each task synthesize >=3 positives (strings that fullmatch the reference regex) and >=3 negatives (strings that do NOT). Generate positives/negatives programmatically from the known reference regex so they are always correct. Prompt format MUST match what the ModelBackend/experiment uses (define a single canonical prompt template constant, e.g. 'Translate the description to a regex.\\nDescription: {desc}\\nRegex:'). Store the reference regex in Sample.target and TaskSpec.reference, kind='regex', positives/negatives in TaskSpec.meta.",
+    "Guarantee reproducibility and DISJOINT splits: same seed -> identical corpus; train and eval example sets share no identical (prompt, reference) pair. Use a single random.Random(seed). Return train as list[Sample] and eval as list[Example] (Example.prompt + Example.task=TaskSpec).",
+    "Wire the corpus into InMemoryDataset usage: add a convenience constructor/classmethod on InMemoryDataset (or a helper in regex_corpus.py) `from_regex_corpus(seed, n_train, n_eval) -> InMemoryDataset` that populates samples (train) and examples (eval). Do not break the existing InMemoryDataset API.",
+    "Enhance VerifiableRewardOracle in src/nl2dsl/adapters/python/reward_oracle.py with OPT-IN dense/partial-credit scoring for RL: add a constructor flag `partial_credit: bool = False`. When True, the regex checker returns score = (#positives matched + #negatives correctly rejected) / (total labeled) as a float in [0,1], while `passed` STILL requires all-correct AND at least one positive (unchanged strict semantics), and an uncompilable regex still yields score=0.0/passed=False, and the fail-closed (no positives) and unsupported-kind behavior is UNCHANGED. When partial_credit is False (the default) behavior is EXACTLY as today (binary 1.0/0.0). This keeps all existing tests in tests/test_reward_oracle.py passing unchanged.",
+    "Add tests/test_regex_corpus.py: (a) same seed reproduces identical corpus; (b) train/eval splits are disjoint; (c) every generated reference regex actually fullmatches all its own positives and rejects all its negatives when scored by VerifiableRewardOracle (i.e. the oracle gives the reference regex passed=True score=1.0) - this proves the data is oracle-consistent; (d) sizes match requested n_train/n_eval.",
+    "Add tests to tests/test_reward_oracle.py for partial_credit mode: a regex matching 2 of 3 positives and rejecting all negatives yields a fractional score strictly between 0 and 1 with passed=False; a fully-correct regex yields score=1.0 passed=True; default (binary) mode unchanged.",
+    "Run the full check suite again; keep ruff/black/mypy/pytest green. Ensure regex_corpus.py and reward_oracle.py import with NO ml extra (pure stdlib)."
+  ],
+  "acceptance_criteria": [
+    "`. .venv/bin/activate && ruff check src tests && black --check src tests && mypy src && pytest -q` all pass, with the new tests included.",
+    "regex_corpus.build_corpus / from_regex_corpus produce reproducible, disjoint train/eval splits whose reference regexes are oracle-consistent (reference scores passed=True under VerifiableRewardOracle).",
+    "VerifiableRewardOracle(partial_credit=True) returns graded fractional regex scores while preserving passed semantics, fail-closed, and unsupported-kind rejection; default constructor behavior is byte-for-byte unchanged and all pre-existing reward tests still pass.",
+    "No ml dependency is imported by the new/changed modules (pure Python)."
+  ],
+  "verification": [
+    ". .venv/bin/activate && pytest -q tests/test_regex_corpus.py tests/test_reward_oracle.py",
+    ". .venv/bin/activate && ruff check src tests && black --check src tests && mypy src && pytest -q"
+  ],
+  "blocked_reason": null,
+  "findings": ""
+}
