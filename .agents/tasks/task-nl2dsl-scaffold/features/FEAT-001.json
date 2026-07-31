@@ -1,0 +1,32 @@
+{
+  "id": "FEAT-001",
+  "type": "chore",
+  "description": "Bootstrap the buildable Python scaffold and tooling for the nl2dsl hexagonal package. Establishes pyproject.toml (PEP 621) with core deps kept minimal and heavy ML deps (torch/transformers/peft) as OPTIONAL extras, ruff/black/mypy configuration, src/ layout package skeleton with importable empty subpackages, .gitignore, .python-version (already 3.11.15), a minimal README stub, GitHub Actions CI, and one placeholder test so the baseline is green. This is the foundation every later feature builds on. Independent of DESIGN.md (FEAT-002) but must land before FEAT-003/FEAT-004.",
+  "status": "completed",
+  "steps": [
+    "Create pyproject.toml using PEP 621 with build-backend hatchling (or setuptools). Project name 'nl2dsl', requires-python '>=3.10'. Keep [project.dependencies] minimal (pure-python only, e.g. typing-extensions if needed). Define optional-dependencies: 'ml' extra = [torch, transformers, peft, datasets] (unpinned or loosely pinned) and 'dev' extra = [pytest, ruff, black, mypy]. Configure [tool.ruff] (line-length 100, select E,F,I,UP,B), [tool.black] (line-length 100), [tool.mypy] (python_version 3.10, strict-ish: disallow_untyped_defs, warn_unused_ignores, ignore_missing_imports for torch/transformers/peft), and [tool.pytest.ini_options] (testpaths=tests). Use src/ layout config so 'nl2dsl' resolves from src/.",
+    "Create the src/ layout package skeleton with __init__.py files: src/nl2dsl/__init__.py (exposing __version__), src/nl2dsl/domain/__init__.py, src/nl2dsl/ports/__init__.py, src/nl2dsl/adapters/__init__.py, src/nl2dsl/adapters/python/__init__.py, src/nl2dsl/adapters/julia/__init__.py, src/nl2dsl/adapters/mojo/__init__.py, src/nl2dsl/eval/__init__.py. These may be empty placeholders for now (FEAT-003/004 fill them); just ensure the package imports cleanly.",
+    "Create .gitignore covering Python (__pycache__, *.pyc, .venv, .mypy_cache, .ruff_cache, .pytest_cache, dist, build, *.egg-info) and editor/OS cruft.",
+    "Create a short README.md stub: one-paragraph project summary (verifiable NL->DSL fine-tuning framework, LoRA/DoRA/IcePop, hexagonal Python+Julia+Mojo), a pointer to DESIGN.md, and quickstart commands (uv venv; uv pip install -e '.[dev]'; pytest -q).",
+    "Create .github/workflows/ci.yml: on push/pull_request, matrix over Python 3.10 and 3.11, steps: checkout, setup-python, install uv, 'uv pip install --system -e .[dev]', ruff check, black --check, mypy src, pytest -q. Do NOT install the 'ml' extra in CI (heavy). Keep it to the Python reference/core path.",
+    "Create tests/__init__.py and tests/test_smoke.py with a placeholder test asserting 'import nl2dsl' works and nl2dsl.__version__ is a non-empty string.",
+    "Verify locally: create venv with 'uv venv', 'uv pip install -e .[dev]', then run ruff check src tests, black --check src tests, mypy src, and pytest -q. All must pass."
+  ],
+  "acceptance_criteria": [
+    "'python -c \"import nl2dsl; print(nl2dsl.__version__)\"' prints a non-empty version without error",
+    "'ruff check src tests' reports no errors",
+    "'black --check src tests' reports all files would be left unchanged",
+    "'mypy src' reports no errors",
+    "'pytest -q' passes (at least the smoke test)",
+    "The 'ml' heavy dependencies (torch/transformers/peft) are optional extras and NOT required to import the package or run the test suite"
+  ],
+  "verification": [
+    "uv venv && uv pip install -e '.[dev]'",
+    "ruff check src tests",
+    "black --check src tests",
+    "mypy src",
+    "pytest -q"
+  ],
+  "blocked_reason": null,
+  "findings": "Scaffold largely pre-created by an earlier pass (pyproject.toml, .gitignore, README.md, all __init__.py files, .github/workflows/ci.yml). Added the missing tests/test_smoke.py (asserts import nl2dsl works and __version__ is a non-empty string). Verified in a fresh .venv via 'uv venv' + 'uv pip install -e .[dev]': ruff check src tests (pass), black --check src tests (10 files unchanged), mypy src (no issues, 8 source files), pytest -q (2 passed), and 'import nl2dsl' prints 0.1.0. The 'ml' extra (torch/transformers/peft/datasets) is optional and NOT installed for tests; CI installs only the 'dev' extra. Julia/Mojo not touched (not installed; later features). hatchling build backend, src/ layout, requires-python >=3.10."
+}
