@@ -6,9 +6,15 @@ and objective-assembly logic are computable on plain floats/lists.
 
 from __future__ import annotations
 
+import math
+
+import pytest
+
 from nl2dsl.adapters.python.grpo_icepop import (
     GrpoBaseline,
     IcePopObjective,
+    icepop_gate,
+    icepop_gate_seq,
     icepop_mask,
     icepop_mask_seq,
 )
@@ -88,6 +94,68 @@ def test_icepop_decorates_grpo_and_masks_tokens() -> None:
     # Second token has k=exp(3)~20 outside [0.5,5] so it is masked (0 contribution).
     assert out.diagnostics["num_masked"] == 1.0
     assert out.diagnostics["masked_fraction"] == 0.5
+
+
+def test_icepop_gate_keeps_or_zeroes_without_reweighting() -> None:
+    # The objective gates the surrogate with a keep/zero indicator, not by the
+    # ratio k, so the in-band surrogate is not scaled by k a second time.
+    assert icepop_gate(1.0) == 1.0
+    assert icepop_gate(2.5) == 1.0
+    assert icepop_gate(0.5) == 1.0  # inclusive lower bound
+    assert icepop_gate(5.0) == 1.0  # inclusive upper bound
+    assert icepop_gate(0.4) == 0.0
+    assert icepop_gate(6.0) == 0.0
+    assert icepop_gate_seq([0.1, 0.5, 1.0, 5.0, 6.0]) == [0.0, 1.0, 1.0, 1.0, 0.0]
+
+
+def test_icepop_does_not_double_apply_the_ratio() -> None:
+    # One in-band token with k == 2.0 (train - infer = ln 2), advantage 1.0.
+    # The clipped surrogate is f_clip(r * A) with r == k == 2.0; the clip band
+    # is [1-eps, 1+eps]*A, so the clipped term is (1 + 0.2) * 1 = 1.2 and the
+    # surrogate = min(2.0, 1.2) = 1.2. Gating keeps it as-is (gate == 1), so the
+    # objective is 1.2 and the loss is -1.2. A mask of M(k) = k would instead
+    # yield 2.0 * 1.2 = 2.4 (loss -2.4), the double-applied ratio the review
+    # flagged.
+    lp = math.log(2.0)
+    stats = PolicyStats(
+        token_logprobs_train=[[lp]],
+        token_logprobs_infer=[[0.0]],
+        token_logprobs_ref=[[lp]],
+        advantages=[[1.0]],
+    )
+    out = IcePopObjective(gamma=0.0, clip_epsilon=0.2).compute(
+        RolloutBatch(rollouts=[Rollout("p", "y")]), stats
+    )
+    assert out.loss == -1.2
+    assert out.diagnostics["num_masked"] == 0.0
+
+
+def test_objective_rejects_ragged_shapes() -> None:
+    # infer row shorter than train row: a shape bug that must raise, not be
+    # silently zero-filled into a wrong-but-finite loss.
+    ragged = PolicyStats(
+        token_logprobs_train=[[-1.0, -1.0]],
+        token_logprobs_infer=[[-1.0]],
+        token_logprobs_ref=[[-1.0, -1.0]],
+        advantages=[[1.0, 1.0]],
+    )
+    batch = RolloutBatch(rollouts=[Rollout("p", "y")])
+    with pytest.raises(ValueError, match="length mismatch"):
+        GrpoBaseline().compute(batch, ragged)
+    with pytest.raises(ValueError, match="length mismatch"):
+        IcePopObjective().compute(batch, ragged)
+
+
+def test_objective_rejects_mismatched_row_counts() -> None:
+    mismatched = PolicyStats(
+        token_logprobs_train=[[-1.0], [-1.0]],
+        token_logprobs_infer=[[-1.0]],
+        token_logprobs_ref=[[-1.0], [-1.0]],
+        advantages=[[1.0], [1.0]],
+    )
+    batch = RolloutBatch(rollouts=[Rollout("p", "y")])
+    with pytest.raises(ValueError, match="shape mismatch"):
+        GrpoBaseline().compute(batch, mismatched)
 
 
 def test_icepop_from_config_uses_bounds_and_gamma() -> None:

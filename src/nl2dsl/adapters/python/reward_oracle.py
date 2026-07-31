@@ -12,11 +12,16 @@ Two checkers are provided and selected by :attr:`TaskSpec.kind`:
 * ``"regex"`` -- compile the candidate as a Python regular expression and
   require it to fully match every positive example in ``TaskSpec.meta`` and
   reject every negative example.
-* ``"exact"`` (default fallback) -- normalized exact-match against
+* ``"exact"`` (also the empty-kind default) -- normalized exact-match against
   :attr:`TaskSpec.reference` (whitespace-collapsed, stripped).
 
+Only these two kinds are implemented. Any other kind (for example the ``sql``
+or ``config`` grammars DESIGN anticipates) is rejected explicitly with
+``passed=False`` rather than silently graded by the wrong checker.
+
 The regex positive/negative examples travel in ``TaskSpec.meta`` under the keys
-``"positives"`` and ``"negatives"`` (lists of strings).
+``"positives"`` and ``"negatives"`` (lists of strings). A regex task must carry
+at least one positive example; the oracle fails closed otherwise.
 """
 
 from __future__ import annotations
@@ -46,12 +51,25 @@ class VerifiableRewardOracle:
         """
         self.full_match = full_match
 
+    #: DSL kinds this oracle actually implements a checker for. Anything else is
+    #: rejected explicitly (fail closed) rather than silently exact-matched.
+    SUPPORTED_KINDS = frozenset({"regex", "exact"})
+
     def score(self, candidate: str, task: TaskSpec) -> RewardResult:
         """Oracle-check one candidate DSL string against ``task``; never raises."""
         kind = (task.kind or "exact").lower()
         if kind == "regex":
             return self._score_regex(candidate, task)
-        return self._score_exact(candidate, task)
+        if kind == "exact":
+            return self._score_exact(candidate, task)
+        # DESIGN lists sql/config as future kinds, but no oracle exists for them
+        # yet. Grading them by string equality would silently score with the
+        # wrong checker, so refuse instead of failing open.
+        return RewardResult(
+            score=0.0,
+            passed=False,
+            detail=f"unsupported task kind: {kind!r} (no oracle implemented)",
+        )
 
     def batch_score(
         self, candidates: Sequence[str], tasks: Sequence[TaskSpec]
@@ -73,7 +91,10 @@ class VerifiableRewardOracle:
         Returns ``passed=True`` with ``score=1.0`` only when the compiled
         pattern matches every positive example and rejects every negative one.
         An uncompilable pattern yields ``score=0.0``/``passed=False`` and never
-        raises.
+        raises. Fails closed when the task carries no positive examples: without
+        at least one positive to verify against, any pattern that merely
+        compiles would otherwise earn full reward, which is exactly the
+        unearned signal a verifiable oracle must prevent.
         """
         try:
             pattern = re.compile(candidate)
@@ -82,6 +103,13 @@ class VerifiableRewardOracle:
 
         positives = _string_list(task.meta.get("positives"))
         negatives = _string_list(task.meta.get("negatives"))
+
+        if not positives:
+            return RewardResult(
+                score=0.0,
+                passed=False,
+                detail="no positive examples; oracle cannot verify (fail closed)",
+            )
 
         matcher = pattern.fullmatch if self.full_match else pattern.search
 
@@ -101,8 +129,7 @@ class VerifiableRewardOracle:
                 )
 
         total = len(positives) + len(negatives)
-        detail = f"passed {total} labeled example(s)" if total else "compiled; no labeled examples"
-        return RewardResult(score=1.0, passed=True, detail=detail)
+        return RewardResult(score=1.0, passed=True, detail=f"passed {total} labeled example(s)")
 
 
 def _string_list(value: object) -> list[str]:

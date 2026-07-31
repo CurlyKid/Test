@@ -53,6 +53,30 @@ def test_uncompilable_pattern_never_raises() -> None:
     assert "uncompilable" in result.detail
 
 
+def test_regex_without_positives_fails_closed() -> None:
+    oracle = VerifiableRewardOracle()
+    # A task with no positive examples must NOT hand out free reward to any
+    # pattern that merely compiles.
+    task = TaskSpec(kind="regex", reference="", meta={})
+    result = oracle.score(r".*", task)
+    assert result.passed is False
+    assert result.score == 0.0
+    assert "no positive" in result.detail
+    # Even the empty pattern (compiles, matches everything) fails closed.
+    assert oracle.score(r"", task).passed is False
+
+
+def test_unsupported_kind_is_rejected() -> None:
+    oracle = VerifiableRewardOracle()
+    # sql/config are anticipated DSLs with no oracle yet; they must not be
+    # silently graded by string exact-match.
+    task = TaskSpec(kind="sql", reference="SELECT 1")
+    result = oracle.score("SELECT 1", task)
+    assert result.passed is False
+    assert result.score == 0.0
+    assert "unsupported task kind" in result.detail
+
+
 def test_exact_match_normalizes_whitespace() -> None:
     oracle = VerifiableRewardOracle()
     task = TaskSpec(kind="exact", reference="SELECT  a FROM t")

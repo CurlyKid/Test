@@ -196,9 +196,11 @@ class RLObjectivePort(Protocol):
 `PolicyStats` exposes per-token train and inference log-probabilities (so the
 ratio k can be formed), advantages, and reference-policy log-probabilities (for
 the KL term). The GRPO baseline implements this port directly; IcePop is a
-decorator that wraps a GRPO instance and applies per-token masking, clipping,
+decorator that wraps a GRPO instance and applies per-token gating, clipping,
 and the KL penalty (see section 5). Invariant: masked tokens contribute no
-gradient.
+surrogate gradient. The `gamma * KL` penalty, when enabled, still applies to
+every token regardless of the gate, because it constrains the trainable policy
+against the reference independently of the surrogate.
 
 ### 4.4 TrainerPort
 
@@ -277,10 +279,33 @@ M(k) = k        if k in [alpha, beta]
 M(k) = 0        otherwise
 ```
 
-Default bounds are alpha=0.5 and beta=5.0 (configurable). Tokens whose ratio
-falls outside the band are masked, so they contribute no gradient to the
-update. This bounds the train/inference discrepancy that any single token can
-inject.
+Default bounds are alpha=0.5 and beta=5.0 (configurable). This `M(k)` is the
+masking primitive as stated in the source material, and it is the reference the
+Mojo hot-path kernel is checked against bit-for-bit (`icepop_mask` in the
+Python adapter).
+
+The objective (section 5.3), however, does not multiply the surrogate by
+`M(k)`. IcePop masking in the paper means keeping or zeroing a token's gradient,
+which is an indicator, not a re-weighting. Define the in-band keep/zero gate:
+
+```
+G(k) = 1        if k in [alpha, beta]
+G(k) = 0        otherwise
+```
+
+The objective gates the clipped surrogate with `G(k)` rather than `M(k)`. This
+matters because the clipped surrogate `f_clip(r * A)` already contains the ratio
+`r`, and `r` is the same quantity as `k` (both are pi_train / pi_infer). Using
+`M(k) = k` as the multiplier would therefore apply the ratio twice: inside the
+band the term would scale like `k^2 * A` rather than `k * A`, biasing IcePop
+relative to the GRPO baseline it is meant to be compared against and undermining
+the oracle-verifiable comparison. Gating with `G(k)` keeps the surrogate
+untouched inside the band and drops it outside, exactly matching the "keep or
+zero the gradient" semantics.
+
+Tokens whose ratio falls outside the band are gated out, so they contribute no
+surrogate gradient to the update. This bounds the train/inference discrepancy
+that any single token can inject.
 
 ### 5.3 Objective
 
@@ -291,7 +316,7 @@ sample a group of G rollouts from the inference policy and average per token:
 J_IcePop(theta) =
   E_{x~D, {y_i}~pi_infer}[
     (1/G) sum_{i=1}^{G} (1/|y_i|) sum_{t=1}^{|y_i|} {
-        M(k_{i,t}, alpha, beta) * f_clip(r_{i,t} * A_hat_{i,t})
+        G(k_{i,t}, alpha, beta) * f_clip(r_{i,t} * A_hat_{i,t})
         - gamma * D_KL(pi_theta || pi_ref)
     }
   ]
@@ -299,19 +324,25 @@ J_IcePop(theta) =
 
 where:
 
-- `M(k_{i,t}, alpha, beta)` is the per-token mask from section 5.2.
+- `G(k_{i,t}, alpha, beta)` is the per-token in-band keep/zero gate from section
+  5.2 (`1` inside the band, `0` outside). It is deliberately the gate `G`, not
+  the mask primitive `M(k) = k`: because `f_clip(r * A)` already carries the
+  ratio `r == k`, multiplying by `M(k) = k` would apply the ratio twice. See
+  section 5.2 for the full rationale.
 - `f_clip` is the GRPO/PPO-style clipping function on the policy-ratio times
   advantage term.
 - `r_{i,t}` is the per-token policy ratio and `A_hat_{i,t}` the estimated
   advantage.
 - `gamma` weights the KL penalty `D_KL(pi_theta || pi_ref)` against a reference
-  policy.
+  policy. The KL term sits outside the gate, so a gated (masked) token still
+  contributes its KL penalty; only its surrogate gradient is dropped.
 
 ### 5.4 Gradient behavior and trade-off
 
-Masked tokens contribute no gradient, which bounds the train/inference
-discrepancy and stabilizes the RL stage. Combined with the clipping term and
-the KL penalty, this keeps updates well behaved even when the two policies
+Masked tokens contribute no surrogate gradient (the `gamma * KL` term still
+applies to them), which bounds the train/inference discrepancy and stabilizes
+the RL stage. Combined with the clipping term and the KL penalty, this keeps
+updates well behaved even when the two policies
 diverge. The trade-off is that overly aggressive masking (a band that is too
 narrow) suppresses rare-but-informative signal, discarding useful gradient
 along with the noise. For that reason the bounds alpha and beta must be
@@ -323,8 +354,8 @@ a starting point to be tuned per task.
 IcePop is not a separate training path. It decorates the GRPO baseline through
 the RLObjectivePort (section 4.3): a GRPO objective implements the port, and
 the IcePop decorator wraps it, computing k per token from the train and
-inference log-probabilities exposed by `PolicyStats`, applying `M`, then the
-clip term, then subtracting the KL penalty. Selecting plain GRPO vs
+inference log-probabilities exposed by `PolicyStats`, gating the clipped
+surrogate with `G(k)`, then subtracting the KL penalty. Selecting plain GRPO vs
 IcePop-decorated GRPO is a configuration choice, so LoRA/DoRA/IcePop
 comparisons stay controlled.
 

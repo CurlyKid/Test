@@ -161,7 +161,7 @@ class IcePopConfig:
     """IcePop RL-stage stabilizer configuration (DESIGN section 5).
 
     ``alpha``/``beta`` bound the per-token train/inference ratio ``k``; tokens
-    with ``k`` outside ``[alpha, beta]`` are masked out (contribute no
+    with ``k`` outside ``[alpha, beta]`` are gated out (contribute no surrogate
     gradient). Defaults follow the Ring-1T paper. ``kl_coeff`` is the ``gamma``
     weight on the KL penalty and ``clip_epsilon`` the GRPO/PPO clip bound. The
     masking math itself is implemented behind the RLObjectivePort in a later
