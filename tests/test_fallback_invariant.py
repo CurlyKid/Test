@@ -9,11 +9,11 @@ All adapter modules must import WITHOUT torch/transformers/peft installed.
 from __future__ import annotations
 
 import importlib
-import importlib.util
 import sys
 
 import pytest
 
+from nl2dsl import capability
 from nl2dsl.adapters.julia.optimizer_stub import JuliaOptimizerAdapter
 from nl2dsl.adapters.mojo.kernels_stub import MojoKernelAdapter
 from nl2dsl.adapters.python.grpo_icepop import icepop_mask, icepop_mask_seq
@@ -39,12 +39,6 @@ def _force_accelerators_absent(monkeypatch: pytest.MonkeyPatch) -> None:
     """Force Julia/Mojo detection off so the Python fallback path is exercised."""
     monkeypatch.setenv(DISABLE_JULIA_ENV, "1")
     monkeypatch.setenv(DISABLE_MOJO_ENV, "1")
-
-
-def test_ml_extra_is_not_required() -> None:
-    # The reference/test path must not depend on the heavy ML stack.
-    for pkg in ("torch", "transformers", "peft"):
-        assert importlib.util.find_spec(pkg) is None, f"{pkg} unexpectedly installed"
 
 
 def test_adapter_modules_import_without_ml_extra() -> None:
@@ -79,3 +73,24 @@ def test_mojo_masking_equals_pure_python_reference() -> None:
     assert adapter.mask_ratios(ks) == icepop_mask_seq(ks)
     # Custom bounds must also agree.
     assert adapter.mask_ratios(ks, alpha=0.3, beta=2.0) == icepop_mask_seq(ks, alpha=0.3, beta=2.0)
+
+
+def test_mojo_bridge_failure_degrades_to_python(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Toolchain reports available, but loading the Mojo module raises (the
+    # early-stable ABI/package drift the design anticipates). The adapter must
+    # still fall back to Python instead of breaking.
+    monkeypatch.setattr(capability, "mojo_available", lambda: True)
+    adapter = MojoKernelAdapter.create()
+    assert adapter.using_fallback is True
+    assert adapter.backend == "python"
+    # Fallback kernels still match the reference exactly.
+    assert adapter.mask_ratio(1.0) == icepop_mask(1.0)
+
+
+def test_julia_bridge_failure_degrades_to_python(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Same failure mode for Julia: bridge reported available but import fails.
+    monkeypatch.setattr(capability, "julia_available", lambda: True)
+    adapter = JuliaOptimizerAdapter.create()
+    assert adapter.using_fallback is True
+    assert adapter.backend == "python"
+    assert adapter.reduce_scores([1.0, 0.0]) == 0.5

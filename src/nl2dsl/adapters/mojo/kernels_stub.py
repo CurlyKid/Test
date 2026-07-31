@@ -59,12 +59,11 @@ class MojoKernelAdapter:
         release, so a missing toolchain OR an ABI/package mismatch surfaces here
         as an exception and is deliberately downgraded to the Python fallback.
         """
-        try:  # pragma: no cover - Mojo is absent in the reference environment
+        try:
             import max  # type: ignore[import-not-found]
-
-            return max
         except Exception:
             return None
+        return max  # pragma: no cover - Mojo is absent in the reference environment
 
     def mask_ratio(self, k: float, alpha: float = 0.5, beta: float = 5.0) -> float:
         """Per-token IcePop mask; fallback delegates to :func:`icepop_mask`."""

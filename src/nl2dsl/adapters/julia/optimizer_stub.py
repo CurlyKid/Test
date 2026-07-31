@@ -55,12 +55,11 @@ class JuliaOptimizerAdapter:
         are optional and may be missing or broken, and any such failure must
         degrade to the Python fallback rather than propagate.
         """
-        try:  # pragma: no cover - Julia is absent in the reference environment
+        try:
             import juliacall  # type: ignore[import-not-found]
-
-            return juliacall
         except Exception:
             return None
+        return juliacall  # pragma: no cover - Julia is absent in the reference environment
 
     def reduce_scores(self, scores: Sequence[float]) -> float:
         """Aggregate a batch of oracle scores into a mean (fallback = pure Python)."""

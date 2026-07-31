@@ -12,13 +12,17 @@ live here:
 
 * :class:`GrpoBaseline` -- a GRPO-style clipped-surrogate objective.
 * :class:`IcePopObjective` -- a decorator that wraps a GRPO objective and adds
-  per-token masking of the train/inference ratio ``k = pi_train / pi_infer``
-  (keep gradient only when ``k in [alpha, beta]``), the clipped surrogate, and a
-  ``gamma * KL`` penalty, exactly as in DESIGN section 5.3.
+  per-token gating of the train/inference ratio ``k = pi_train / pi_infer``
+  (keep the surrogate gradient only when ``k in [alpha, beta]``), the clipped
+  surrogate, and a ``gamma * KL`` penalty, exactly as in DESIGN section 5.3.
 
 The standalone :func:`icepop_mask` / :func:`icepop_mask_seq` functions expose
 the masking primitive on its own so hot-path accelerators (the Mojo kernel
-adapter) can be checked against this reference bit-for-bit.
+adapter) can be checked against this reference bit-for-bit. The related
+:func:`icepop_gate` / :func:`icepop_gate_seq` functions expose the in-band
+keep/zero indicator that the objective uses to gate the surrogate (DESIGN
+section 5.3); it is distinct from the mask primitive so the surrogate's own
+ratio is not applied twice.
 """
 
 from __future__ import annotations
@@ -28,6 +32,7 @@ from dataclasses import dataclass, field
 
 from nl2dsl.domain.models import (
     IcePopConfig,
+    LogProbs,
     ObjectiveOutput,
     PolicyStats,
     RolloutBatch,
@@ -36,6 +41,8 @@ from nl2dsl.domain.models import (
 __all__ = [
     "icepop_mask",
     "icepop_mask_seq",
+    "icepop_gate",
+    "icepop_gate_seq",
     "GrpoBaseline",
     "IcePopObjective",
 ]
@@ -45,9 +52,14 @@ def icepop_mask(k: float, alpha: float = 0.5, beta: float = 5.0) -> float:
     """Per-token IcePop mask ``M(k)`` (DESIGN section 5.2).
 
     Returns ``k`` when the train/inference ratio lies inside the band
-    ``[alpha, beta]`` (inclusive boundaries) and ``0.0`` otherwise, so tokens
-    whose ratio falls outside the band contribute no gradient. Defaults follow
-    the Ring-1T paper (``alpha=0.5``, ``beta=5.0``).
+    ``[alpha, beta]`` (inclusive boundaries) and ``0.0`` otherwise. Defaults
+    follow the Ring-1T paper (``alpha=0.5``, ``beta=5.0``).
+
+    This is the masking primitive ``M(k)`` exactly as written in the spec, and
+    it is the reference the Mojo hot-path kernel is checked against. Note that
+    the RL objective does NOT multiply the clipped surrogate by ``M(k)`` (that
+    would apply the ratio twice, since the surrogate already contains
+    ``r == k``); it gates the surrogate with :func:`icepop_gate` instead.
     """
     if alpha <= k <= beta:
         return k
@@ -57,6 +69,27 @@ def icepop_mask(k: float, alpha: float = 0.5, beta: float = 5.0) -> float:
 def icepop_mask_seq(ks: list[float], alpha: float = 0.5, beta: float = 5.0) -> list[float]:
     """Vectorized, token-wise variant of :func:`icepop_mask` over a sequence."""
     return [icepop_mask(k, alpha, beta) for k in ks]
+
+
+def icepop_gate(k: float, alpha: float = 0.5, beta: float = 5.0) -> float:
+    """In-band keep/zero indicator ``G(k)`` used by the IcePop objective.
+
+    Returns ``1.0`` when the train/inference ratio lies inside the band
+    ``[alpha, beta]`` (inclusive boundaries) and ``0.0`` otherwise. Unlike
+    :func:`icepop_mask` (which returns ``k`` in band), this is a pure gate: it
+    keeps or zeroes the surrogate's gradient without re-weighting it by the
+    ratio, which is what "masking" means in the Ring-1T paper. The objective
+    (DESIGN section 5.3) multiplies the clipped surrogate ``f_clip(r * A)`` by
+    this gate so the ratio ``r == k`` is applied once, not twice.
+    """
+    if alpha <= k <= beta:
+        return 1.0
+    return 0.0
+
+
+def icepop_gate_seq(ks: list[float], alpha: float = 0.5, beta: float = 5.0) -> list[float]:
+    """Vectorized, token-wise variant of :func:`icepop_gate` over a sequence."""
+    return [icepop_gate(k, alpha, beta) for k in ks]
 
 
 def _clamp(value: float, low: float, high: float) -> float:
@@ -89,6 +122,36 @@ def _mean(values: list[float]) -> float:
     if not values:
         return 0.0
     return sum(values) / len(values)
+
+
+def _check_shapes(**matrices: LogProbs) -> None:
+    """Assert the named per-token matrices are shape-consistent.
+
+    Every matrix must have the same number of rows, and each row must have the
+    same length across matrices. This surfaces ragged train/infer/ref/advantage
+    inputs (a log-prob plumbing bug) as an explicit ``ValueError`` instead of
+    silently filling the gaps with zeros and returning a wrong-but-finite loss.
+    Empty rollouts (zero rows, or empty rows) are consistent and allowed.
+    """
+    items = list(matrices.items())
+    if not items:
+        return
+    ref_name, ref_matrix = items[0]
+    n_rows = len(ref_matrix)
+    for name, matrix in items[1:]:
+        if len(matrix) != n_rows:
+            raise ValueError(
+                "PolicyStats shape mismatch: "
+                f"{ref_name} has {n_rows} rollout(s) but {name} has {len(matrix)}"
+            )
+    for row_idx in range(n_rows):
+        row_len = len(ref_matrix[row_idx])
+        for name, matrix in items[1:]:
+            if len(matrix[row_idx]) != row_len:
+                raise ValueError(
+                    f"PolicyStats row {row_idx} length mismatch: "
+                    f"{ref_name} has {row_len} token(s) but {name} has {len(matrix[row_idx])}"
+                )
 
 
 @dataclass
@@ -136,6 +199,11 @@ class GrpoBaseline:
 
     def compute(self, batch: RolloutBatch, stats: PolicyStats) -> ObjectiveOutput:
         """Return the scalar loss plus diagnostics for one update step."""
+        _check_shapes(
+            token_logprobs_train=stats.token_logprobs_train,
+            token_logprobs_infer=stats.token_logprobs_infer,
+            advantages=stats.advantages,
+        )
         surrogates = self.token_surrogates(stats)
         per_rollout = [_mean(row) for row in surrogates]
         objective = _mean(per_rollout)
@@ -156,14 +224,24 @@ class IcePopObjective:
 
     Wraps an ``inner`` GRPO objective and, per DESIGN section 5.3, assembles::
 
-        J = mean_i mean_t [ M(k_{i,t}) * f_clip(r_{i,t} * A) - gamma * KL ]
+        J = mean_i mean_t [ G(k_{i,t}) * f_clip(r_{i,t} * A) - gamma * KL ]
 
-    where ``k = pi_train / pi_infer`` drives the per-token mask
-    :func:`icepop_mask` over the configurable band ``[alpha, beta]``, the inner
+    where ``k = pi_train / pi_infer`` drives the per-token in-band gate
+    :func:`icepop_gate` over the configurable band ``[alpha, beta]``, the inner
     objective supplies the clipped surrogate ``f_clip(r * A)``, and ``gamma``
     weights the KL penalty against the reference policy. All of ``alpha``,
     ``beta``, ``gamma`` and the surrogate ``clip_epsilon`` are configurable
     constructor arguments.
+
+    Gating vs. the mask primitive: the surrogate ``f_clip(r * A)`` already
+    contains the ratio ``r``, which is the same quantity as ``k``. Multiplying
+    it by the mask ``M(k) = k`` (:func:`icepop_mask`) would apply the ratio
+    twice (the in-band term would scale like ``k^2 * A``), which changes the
+    objective's shape relative to the GRPO baseline it is meant to be compared
+    against. IcePop masking in the paper means keeping or zeroing a token's
+    gradient, so the objective uses the keep/zero indicator ``G(k)``
+    (:func:`icepop_gate`) rather than ``M(k)``. The ``M(k) = k`` primitive is
+    retained unchanged for the Mojo hot-path kernel reference (DESIGN 5.2).
     """
 
     alpha: float = 0.5
@@ -212,9 +290,16 @@ class IcePopObjective:
         """Return the IcePop-masked GRPO loss plus diagnostics.
 
         Delegates the clipped surrogate to the wrapped GRPO objective, then
-        applies the per-token mask, subtracts the KL penalty, and aggregates
-        mean-over-tokens then mean-over-rollouts. The loss is ``-J``.
+        gates it with the in-band keep/zero indicator :func:`icepop_gate`,
+        subtracts the KL penalty, and aggregates mean-over-tokens then
+        mean-over-rollouts. The loss is ``-J``.
         """
+        _check_shapes(
+            token_logprobs_train=stats.token_logprobs_train,
+            token_logprobs_infer=stats.token_logprobs_infer,
+            token_logprobs_ref=stats.token_logprobs_ref,
+            advantages=stats.advantages,
+        )
         surrogates = self.inner.token_surrogates(stats)
         ratios = self.token_ratios(stats)
 
@@ -229,13 +314,13 @@ class IcePopObjective:
             token_terms: list[float] = []
             for tok_idx, surrogate in enumerate(surrogate_row):
                 k = _at(ratio_row, tok_idx)
-                mask = icepop_mask(k, self.alpha, self.beta)
+                gate = icepop_gate(k, self.alpha, self.beta)
                 total_tokens += 1
-                if mask == 0.0:
+                if gate == 0.0:
                     masked_tokens += 1
                 kl = _kl_estimate(_at(train_row, tok_idx), _at(ref_row, tok_idx))
                 kl_sum += kl
-                token_terms.append(mask * surrogate - self.gamma * kl)
+                token_terms.append(gate * surrogate - self.gamma * kl)
             per_rollout.append(_mean(token_terms))
 
         objective = _mean(per_rollout)
